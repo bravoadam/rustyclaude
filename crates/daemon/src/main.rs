@@ -185,6 +185,9 @@ struct Login {
 #[derive(Default)]
 struct Live {
     login: Option<Login>,
+    /// App account label of the last login done here, for sessions with no SessionDef to
+    /// keep it in (started by hand). Lost if the daemon restarts.
+    account: Option<String>,
     limited: bool,
     /// Limit messages at or below this count are old (from before the last login).
     limit_base: usize,
@@ -536,7 +539,7 @@ fn supervise(st: &State) {
         view.push(SessionInfo {
             id: r.name.clone(),
             name: r.name.clone(),
-            account: def.and_then(|d| d.account.clone()).unwrap_or_else(|| {
+            account: def.and_then(|d| d.account.clone()).or_else(|| l.account.clone()).unwrap_or_else(|| {
                 if l.needs_login { "not logged in" } else { "unknown" }.into()
             }),
             cwd: def.map(|d| d.dir.clone()).unwrap_or_else(|| r.path.clone()),
@@ -668,8 +671,9 @@ fn drive_login(st: &State, name: &str, l: &mut Live, screen: &str, c: Counts, de
             }
             let _ = tmux::restore_size(name);
             if def.is_some() {
-                st.update_def(name, |d| d.account = Some(account));
+                st.update_def(name, |d| d.account = Some(account.clone()));
             }
+            l.account = Some(account);
             st.status(name, "success", None);
         } else if c.failed > b.failed {
             l.login = None;
@@ -785,11 +789,12 @@ fn action(st: &State, name: &str, action: &str) -> Result<()> {
                 return Ok(());
             }
             let r = tmux::list_sessions()?.into_iter().find(|r| r.name == name).context("no such tmux session")?;
+            let account = st.live.lock().unwrap().get(name).and_then(|l| l.account.clone());
             // Keep its current config (whatever it was started with); it keeps running as-is.
             st.cfg.lock().unwrap().sessions.push(SessionDef {
                 name: name.into(),
                 dir: r.path,
-                account: None,
+                account,
                 autostart: true,
                 stopped: false,
                 isolated: false,

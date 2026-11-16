@@ -49,28 +49,62 @@ fn with_display<R>(f: impl FnOnce(&xlib::Xlib, *mut xlib::Display) -> R) -> Opti
 }
 
 /// Gives `wv` the keyboard: X input focus on its browser window, and CEF focus inside it.
+///
+/// A webview that was only just shown may not be mapped yet: Chromium maps it on its own X
+/// connection, which it hasn't flushed by the time we look on ours. Then this tries again
+/// shortly, for as long as `wv` is still where typing should go. Pages notice: claude.ai's
+/// OAuth org picker stays disabled until the page has had focus for 700 ms, so without it
+/// the first click on an organization did nothing.
 pub fn focus(wv: &Webview) {
-    let _ = wv.with_webview(|pw| {
+    focus_or_retry(wv, 20);
+}
+
+fn focus_or_retry(wv: &Webview, tries: u32) {
+    let (app, label) = (wv.app_handle().clone(), wv.label().to_string());
+    let _ = wv.with_webview(move |pw| {
         let Some(host) = pw.downcast_ref::<tauri_runtime_cef::Webview>().and_then(|w| w.browser().host()) else {
             return;
         };
         let xid = host.window_handle() as c_ulong;
-        if xid != 0 {
-            with_display(|x, d| unsafe {
+        let focused = xid != 0
+            && with_display(|x, d| unsafe {
                 // Focusing a window that isn't viewable is a BadMatch, and the process-wide
-                // Xlib error handler isn't ours to replace, so check first. Hidden accounts are
-                // unmapped by the runtime on this same thread, so this can't race.
+                // Xlib error handler isn't ours to replace, so check first.
                 let mut attrs = std::mem::MaybeUninit::<xlib::XWindowAttributes>::uninit();
-                if (x.XGetWindowAttributes)(d, xid, attrs.as_mut_ptr()) != 0
-                    && attrs.assume_init().map_state == xlib::IsViewable
-                {
+                let viewable = (x.XGetWindowAttributes)(d, xid, attrs.as_mut_ptr()) != 0
+                    && attrs.assume_init().map_state == xlib::IsViewable;
+                if viewable {
                     (x.XSetInputFocus)(d, xid, xlib::RevertToParent, xlib::CurrentTime);
                     (x.XFlush)(d);
                 }
+                viewable
+            })
+            .unwrap_or(false);
+        host.set_focus(1);
+        if !focused && tries > 0 {
+            // Not from here: this callback runs with the runtime's window registry locked.
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let app2 = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    if still_target(&app2, &label) {
+                        if let Some(wv) = app2.get_webview(&label) {
+                            focus_or_retry(&wv, tries - 1);
+                        }
+                    }
+                });
             });
         }
-        host.set_focus(1);
     });
+}
+
+/// Whether `label` is still the webview that should be typing.
+fn still_target(app: &AppHandle, label: &str) -> bool {
+    let target = WATCH.with(|w| w.borrow().as_ref().map(|w| w.target));
+    match target {
+        Some(target) => target(app).is_some_and(|wv| wv.label() == label),
+        None => true,
+    }
 }
 
 /// Starts watching X focus. `any` is any webview in the main window, used to find the

@@ -18,6 +18,7 @@ fn main() {
         "set_autostart",
         "web_notify",
         "focus_self",
+        "window_focused",
         "media_upload",
         "media_convert",
         "media_status",

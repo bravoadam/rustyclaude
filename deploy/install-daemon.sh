@@ -15,6 +15,12 @@ CLAUDE_BIN="$(command -v claude || true)"
 [ -x "$CLAUDE_BIN" ] || { echo "Claude Code not found. Install it:  curl -fsSL https://claude.ai/install.sh | bash"; exit 1; }
 command -v cargo >/dev/null || { [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"; }
 command -v cargo >/dev/null || { echo "Install Rust:  curl https://sh.rustup.rs -sSf | sh"; exit 1; }
+# rustup from apt or snap comes with no toolchain, and then cargo refuses to run.
+if command -v rustup >/dev/null && ! rustup show active-toolchain >/dev/null 2>&1; then
+  echo "Installing the stable Rust toolchain…"
+  rustup default stable
+fi
+command -v cc >/dev/null || { echo "Install a C compiler (Rust links with it):  sudo apt install -y build-essential"; exit 1; }
 
 CONF_DIR="$HOME/.config/rustyclaude"
 UNIT_DIR="$HOME/.config/systemd/user"

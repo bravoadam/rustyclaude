@@ -28,3 +28,15 @@ The Linux pump is a GLib source woken through its own pipe, and winit-gtk4 block
 same GLib context, so CEF's work runs without waking winit. Also waking winit made it run
 a full event-loop iteration for every task CEF posts (~500/s with claude.ai open, vs ~5/s
 after).
+
+## 3. Pump CEF's loop before `cef::shutdown()`
+
+`src/runtime.rs` (`run`).
+
+The runtime called `cef::shutdown()` as soon as the event loop returned, once every
+browser had reported `on_before_close`. Chromium deletes its own per-browser objects in
+tasks it posts after that callback, and with the external pump those only run when
+`do_message_loop_work` is called. So shutdown destroyed each profile with its browsers
+still attached, and their observers touched services already gone: a SIGSEGV under
+`BrowserManagerService::Shutdown` in about half of all quits (GNOME then showed
+"Something went wrong"). `run` now pumps the loop for 500 ms first.

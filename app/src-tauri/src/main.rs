@@ -663,6 +663,22 @@ fn focus_self(webview: tauri::Webview) {
     focus_webview(&webview);
 }
 
+/// Whether the app window has keyboard focus. inject.js reports this to claude.ai as the
+/// page's focus, since CEF doesn't tell its embedded pages reliably.
+#[tauri::command]
+fn window_focused(app: AppHandle) -> bool {
+    app.get_window(MAIN).and_then(|w| w.is_focused().ok()).unwrap_or(false)
+}
+
+/// Tells every claude.ai page when the app window gains or loses focus (see inject.js).
+fn tell_pages_focus(app: &AppHandle, focused: bool) {
+    for (label, wv) in app.webviews() {
+        if label.starts_with("acct-") {
+            let _ = wv.eval(format!("window.__rcAppFocus?.({focused})"));
+        }
+    }
+}
+
 #[tauri::command]
 fn set_panel(app: AppHandle, panel: Option<String>) {
     app.state::<Shared>().lock().unwrap().panel = panel;
@@ -929,7 +945,12 @@ fn main() {
             let handle = app.handle().clone();
             win.on_window_event(move |ev| match ev {
                 WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => layout(&handle),
-                WindowEvent::Focused(true) => clear_active_attention(&handle),
+                WindowEvent::Focused(focused) => {
+                    if *focused {
+                        clear_active_attention(&handle);
+                    }
+                    tell_pages_focus(&handle, *focused);
+                }
                 // On Linux, closing quits: docks like Dash-to-Dock implement "Quit" by
                 // closing the window, so the two can't be told apart.
                 #[cfg(target_os = "linux")]
@@ -1033,6 +1054,7 @@ fn main() {
             set_autostart,
             web_notify,
             focus_self,
+            window_focused,
             media::media_upload,
             media::media_convert,
             media::media_status,

@@ -9,6 +9,57 @@
     window.__TAURI_INTERNALS__?.invoke('focus_self').catch(() => {});
   }, true);
 
+  // Many claude.ai buttons (permission prompts, the OAuth org picker and Authorize, ...) have
+  // an anti-clickjacking guard: they work only once the page has had focus for 700 ms, stop
+  // on any window blur, and re-arm only on a window 'focus' event. CEF on Linux reports focus
+  // unreliably for these embedded browsers: document.hasFocus() is false, and after one blur
+  // (focus moving to the sidebar, say) no 'focus' event comes back, so the buttons stayed
+  // dead. The page's focus is the app window's instead: the app reports changes through
+  // __rcAppFocus, and blurs CEF sends while the window still has focus are dropped.
+  {
+    let appFocused = true; // until the app answers below
+    const visible = () => document.visibilityState === 'visible';
+    Document.prototype.hasFocus = function () {
+      return appFocused && visible();
+    };
+    // Registered before the page's own listeners, so this runs first and stops them.
+    window.addEventListener('blur', (e) => {
+      if (e.isTrusted && e.target === window && appFocused) e.stopImmediatePropagation();
+    }, true);
+    // The guard resets when the page is hidden (another account shown) and re-arms on 'focus'.
+    document.addEventListener('visibilitychange', () => {
+      if (appFocused && visible()) window.dispatchEvent(new FocusEvent('focus'));
+    });
+    const setFocus = (f) => {
+      if (f === appFocused) return;
+      appFocused = f;
+      window.dispatchEvent(new FocusEvent(f ? 'focus' : 'blur'));
+    };
+    Object.defineProperty(window, '__rcAppFocus', { value: setFocus });
+    window.__TAURI_INTERNALS__?.invoke('window_focused').then((f) => setFocus(!!f), () => {});
+  }
+
+  // claude.ai ignores a mouse click on a question's option if the pointer moved 4px or more
+  // between press and release (it takes that for a drag to select text). Clicking on an Apple
+  // trackpad under Linux often moves the cursor that much, so the answers never registered.
+  // Small moves on an option now count as a click: the release reports the press position.
+  {
+    let down = null;
+    window.addEventListener('pointerdown', (e) => {
+      down = e.pointerType === 'mouse' && e.target instanceof Element && e.target.closest('[data-cds-option]')
+        ? { x: e.clientX, y: e.clientY } : null;
+    }, true);
+    window.addEventListener('pointerup', (e) => {
+      if (!down || e.pointerType !== 'mouse') return;
+      const { x, y } = down;
+      down = null;
+      if (Math.hypot(e.clientX - x, e.clientY - y) < 24) {
+        Object.defineProperty(e, 'clientX', { value: x });
+        Object.defineProperty(e, 'clientY', { value: y });
+      }
+    }, true);
+  }
+
   // CEF on Linux is built without H.264, H.265 and AAC, so most MP4s won't play. When a
   // video or audio element can't play its source, the app converts the file to WebM with
   // ffmpeg (see media.rs) and the element plays that instead.

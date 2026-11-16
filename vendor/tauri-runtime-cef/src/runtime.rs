@@ -15,7 +15,7 @@ use std::{
     atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering},
     mpsc::{self, Receiver, Sender},
   },
-  time::Duration,
+  time::{Duration, Instant},
 };
 
 use cef::*;
@@ -3725,6 +3725,15 @@ impl<T: UserEvent> Runtime<T> for CefRuntime<T> {
       self.scheme_registry,
     );
     let _ = self.event_loop.run_app(app);
+    // `on_before_close` comes before Chromium has destroyed its own objects for each
+    // browser: it deletes them in tasks it posts afterwards, which only run when the
+    // loop is pumped. Shutting down with them still alive crashes (SIGSEGV in their
+    // observers, under BrowserManagerService::Shutdown), so give those tasks time to run.
+    let until = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < until {
+      cef::do_message_loop_work();
+      std::thread::sleep(Duration::from_millis(5));
+    }
     cef::shutdown();
   }
 }

@@ -13,9 +13,19 @@ data="${XDG_DATA_HOME:-$HOME/.local/share}"
 bin="$HOME/.local/bin/rustyclaude"
 desktop="dev.rustyclaude.app.desktop"   # must match the Wayland app id (tauri.conf identifier)
 
+lib="$HOME/.local/lib/rustyclaude"
+
 mkdir -p "$(dirname "$bin")" "$data/applications" "$data/icons/hicolor/256x256/apps" "$data/kglobalaccel"
-# Replace rather than overwrite, so this works while the app is running.
-install -m755 ../target/release/rustyclaude-app "$bin.new" && mv -f "$bin.new" "$bin"
+# The app runs on CEF, which loads libcef.so and its resources from the binary's own
+# directory, so all of it goes in one place and $bin is a launcher. Built into a fresh
+# directory and swapped in, so this works while the app is running.
+rel=../target/release
+rm -rf "$lib.new" && mkdir -p "$lib.new"
+cp -a "$rel/rustyclaude-app" "$rel"/libcef.so "$rel"/*.pak "$rel"/*.bin "$rel"/icudtl.dat \
+  "$rel"/libvk_swiftshader.so "$rel"/libvulkan.so.1 "$rel"/vk_swiftshader_icd.json "$rel"/locales "$lib.new/"
+[ -d "$rel/extensions" ] && cp -a "$rel/extensions" "$lib.new/"
+rm -rf "$lib.old" && { [ ! -e "$lib" ] || mv "$lib" "$lib.old"; } && mv "$lib.new" "$lib" && rm -rf "$lib.old"
+printf '#!/bin/sh\nexec "%s/rustyclaude-app" "$@"\n' "$lib" > "$bin.new" && chmod 755 "$bin.new" && mv -f "$bin.new" "$bin"
 install -m644 src-tauri/icons/128x128@2x.png "$data/icons/hicolor/256x256/apps/rustyclaude.png"
 
 # Earlier versions used RustyClaude.desktop.
