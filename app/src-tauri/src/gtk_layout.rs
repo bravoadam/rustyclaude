@@ -29,6 +29,19 @@ pub fn add_quit_action(app: &AppHandle, win: &Window) {
     gtk_app.add_action(&quit);
 }
 
+/// GNOME draws the title bar (server-side) with its own rounded top, and some GTK themes
+/// round every window's corners too, which notched the content's top corners under it. The
+/// top corners are squared; the bottom ones stay as the theme has them. Above user priority,
+/// since such themes usually live in ~/.config/gtk-4.0/gtk.css.
+pub fn square_corners(win: &Window) {
+    let Ok(w) = win.gtk_window() else { return };
+    let css = gtk::CssProvider::new();
+    css.load_from_string("window.rc-main { border-top-left-radius: 0; border-top-right-radius: 0; }");
+    #[allow(deprecated)]
+    gtk::style_context_add_provider_for_display(&WidgetExt::display(&w), &css, gtk::STYLE_PROVIDER_PRIORITY_USER + 1);
+    w.add_css_class("rc-main");
+}
+
 thread_local! {
     /// The CEF runtime's webview area: the box below the menu bar. Looked up once at
     /// setup, because asking the runtime for the GTK window from layout code (which

@@ -163,6 +163,12 @@ fn refresh(app: &AppHandle) {
         if let Ok(menu) = build_menu(app, &v) {
             let _ = app.set_menu(menu);
         }
+        // GNOME already draws a title bar, and a menu bar under it looked like a second one.
+        // Hidden, its shortcuts stay registered.
+        #[cfg(target_os = "linux")]
+        if let Some(win) = app.get_window(MAIN) {
+            let _ = win.hide_menu();
+        }
     }
     #[cfg(target_os = "linux")]
     if let Some(win) = app.get_window(MAIN) {
@@ -831,7 +837,13 @@ fn main() {
     // Chromium (CEF) on Linux: WebKitGTK is challenged by Cloudflare (email sign-in, the
     // session WebSockets) and is slower there. macOS keeps the system WebKit.
     #[cfg(target_os = "linux")]
-    let builder = builder.runtime(tauri_runtime_cef::Cef::default());
+    let builder = builder.runtime(
+        // Draw pages on the GPU. Without these, Chromium on Linux rasterized claude.ai on the
+        // CPU, and its animations (spinners, the question card) cost a lot at 4K.
+        tauri_runtime_cef::Cef::default()
+            .command_line_arg("enable-gpu-rasterization", None::<String>)
+            .command_line_arg("ignore-gpu-blocklist", None::<String>),
+    );
     #[cfg(target_os = "macos")]
     let builder = builder.runtime(tauri_runtime_wry::Wry::default());
     builder
@@ -970,6 +982,8 @@ fn main() {
             build_tray(app.handle())?;
             #[cfg(target_os = "linux")]
             gtk_layout::add_quit_action(app.handle(), &win);
+            #[cfg(target_os = "linux")]
+            gtk_layout::square_corners(&win);
             #[cfg(target_os = "linux")]
             gtk_layout::watch_content_height(app.handle(), &win, layout);
 
