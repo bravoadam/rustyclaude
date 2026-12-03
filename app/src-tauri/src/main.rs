@@ -66,6 +66,19 @@ struct PendingOauth {
     session: String,
     /// redirect_uri from the authorize URL; the code arrives as a navigation to it.
     redirect: Option<String>,
+    /// It's Claude Code's own sign-in, so the app may click Authorize for the user (once).
+    auto: bool,
+}
+
+/// Claude Code's OAuth client. Authorize is clicked automatically only for this client.
+const CLAUDE_CODE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+
+/// A claude.ai (or claude.com) page asking to authorize Claude Code.
+fn is_claude_code_authorize(u: &Url) -> bool {
+    u.scheme() == "https"
+        && matches!(u.host_str(), Some("claude.ai" | "claude.com"))
+        && u.path().ends_with("/oauth/authorize")
+        && u.query_pairs().any(|(k, v)| k == "client_id" && v == CLAUDE_CODE_CLIENT_ID)
 }
 
 #[derive(Default)]
@@ -739,16 +752,65 @@ fn notify_native(app: AppHandle, title: String, body: String) {
 fn begin_oauth(app: AppHandle, account: String, host: String, session: String, url: String) -> Result<(), String> {
     let parsed: Url = url.parse().map_err(|_| "bad sign-in URL".to_string())?;
     let redirect = parsed.query_pairs().find(|(k, _)| k == "redirect_uri").map(|(_, v)| v.into_owned());
+    let auto = is_claude_code_authorize(&parsed);
     let wv = app.get_webview(&format!("acct-{account}")).ok_or("no such account tab")?;
     {
         let st = app.state::<Shared>();
         let mut st = st.lock().unwrap();
-        st.pending_oauth.insert(account.clone(), PendingOauth { host, session, redirect });
+        st.pending_oauth.insert(account.clone(), PendingOauth { host, session, redirect, auto });
         // We're about to load the sign-in page here; selecting must not replace it.
         st.unloaded.remove(&account);
     }
     wv.navigate(parsed).map_err(|e| e.to_string())?;
     select(&app, &account);
+    Ok(())
+}
+
+/// Whether this page is a sign-in the app opened for a move, which it will approve itself.
+#[tauri::command]
+fn oauth_auto(app: AppHandle, webview: tauri::Webview) -> bool {
+    auto_pending(&app, &webview).is_some()
+}
+
+/// The account whose tab `wv` is, if it shows Claude Code's authorize page for a move the
+/// user started there and that the app hasn't approved yet.
+fn auto_pending(app: &AppHandle, wv: &tauri::Webview) -> Option<String> {
+    let account = wv.label().strip_prefix("acct-")?.to_string();
+    let url = wv.url().ok()?;
+    if !is_claude_code_authorize(&url) || url.host_str() != Some("claude.ai") {
+        return None;
+    }
+    let st = app.state::<Shared>();
+    let st = st.lock().unwrap();
+    let p = st.pending_oauth.get(&account)?;
+    let redirect = url.query_pairs().find(|(k, _)| k == "redirect_uri").map(|(_, v)| v.into_owned());
+    (p.auto && (p.redirect.is_none() || p.redirect == redirect)).then_some(account)
+}
+
+/// Clicks Authorize at (x, y) (CSS pixels in the page) for a move's sign-in, as the user
+/// would: through Chromium's input pipeline, so the page sees a real click. Once per move.
+#[tauri::command]
+fn oauth_authorize_click(app: AppHandle, webview: tauri::Webview, x: f64, y: f64) -> Result<(), String> {
+    let account = auto_pending(&app, &webview).ok_or("no sign-in to approve here")?;
+    if let Some(p) = app.state::<Shared>().lock().unwrap().pending_oauth.get_mut(&account) {
+        p.auto = false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use tauri_runtime_cef::{allocate_devtools_message_id, WebviewCefExt};
+        std::thread::spawn(move || {
+            for (ty, buttons) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
+                let Ok(id) = allocate_devtools_message_id() else { return };
+                let msg = serde_json::json!({ "id": id, "method": "Input.dispatchMouseEvent", "params": {
+                    "type": ty, "x": x, "y": y, "button": if ty == "mouseMoved" { "none" } else { "left" },
+                    "buttons": buttons, "clickCount": 1, "pointerType": "mouse" } });
+                if webview.send_dev_tools_message(msg.to_string().as_bytes()).is_err() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+        });
+    }
     Ok(())
 }
 
@@ -1072,6 +1134,8 @@ fn main() {
             notify_native,
             begin_oauth,
             cancel_oauth,
+            oauth_auto,
+            oauth_authorize_click,
             get_autostart,
             set_autostart,
             web_notify,

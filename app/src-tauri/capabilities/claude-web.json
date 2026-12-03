@@ -1,12 +1,14 @@
 {
   "identifier": "claude-web",
-  "description": "claude.ai pages may only forward notifications, take keyboard focus, ask whether the app window has focus, and have videos the build can't play converted. Nothing else is exposed to remote content.",
+  "description": "claude.ai pages may only forward notifications, take keyboard focus, ask whether the app window has focus, have the app approve a sign-in it opened for a session move, and have videos the build can't play converted. Nothing else is exposed to remote content.",
   "webviews": ["acct-*"],
   "remote": { "urls": ["https://claude.ai/*", "https://*.claude.ai/*"] },
   "permissions": [
     "allow-web-notify",
     "allow-focus-self",
     "allow-window-focused",
+    "allow-oauth-auto",
+    "allow-oauth-authorize-click",
     "allow-media-upload",
     "allow-media-convert",
     "allow-media-status",

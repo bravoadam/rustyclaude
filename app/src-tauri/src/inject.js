@@ -39,6 +39,37 @@
     window.__TAURI_INTERNALS__?.invoke('window_focused').then((f) => setFocus(!!f), () => {});
   }
 
+  // Moving a host session to this account opens Claude Code's sign-in here. The app approves
+  // it itself (it checks the page and that a move it started is waiting on it); the page only
+  // says where Authorize is, once it has been on screen long enough for claude.ai's focus
+  // guard to accept a click. The window may not have focus meanwhile, so the page is told it
+  // has: the click comes from the app, not from something on the page.
+  if (location.pathname === '/oauth/authorize') {
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    invoke?.('oauth_auto').then((ok) => {
+      if (!ok) return;
+      window.__rcAppFocus?.(true);
+      const until = Date.now() + 60000;
+      let seen = 0;
+      const tick = () => {
+        if (Date.now() > until) return;
+        const b = [...document.querySelectorAll('button')].find((e) => e.textContent.trim() === 'Authorize');
+        if (!b || b.disabled || b.getAttribute('aria-disabled') === 'true' || !b.getClientRects().length) {
+          seen = 0;
+          return setTimeout(tick, 300);
+        }
+        if (!seen) seen = Date.now();
+        if (Date.now() - seen < 1500) return setTimeout(tick, 300);
+        b.scrollIntoView({ block: 'center' });
+        const r = b.getBoundingClientRect();
+        const x = r.left + r.width / 2, y = r.top + r.height / 2;
+        if (!b.contains(document.elementFromPoint(x, y))) return setTimeout(tick, 300); // covered
+        invoke('oauth_authorize_click', { x, y }).catch(() => {});
+      };
+      tick();
+    }, () => {});
+  }
+
   // claude.ai ignores a mouse click on a question's option if the pointer moved 4px or more
   // between press and release (it takes that for a drag to select text). Clicking on an Apple
   // trackpad under Linux often moves the cursor that much, so the answers never registered.

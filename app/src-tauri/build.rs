@@ -19,6 +19,8 @@ fn main() {
         "web_notify",
         "focus_self",
         "window_focused",
+        "oauth_auto",
+        "oauth_authorize_click",
         "media_upload",
         "media_convert",
         "media_status",

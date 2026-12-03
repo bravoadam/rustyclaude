@@ -34,6 +34,8 @@ use tokio_tungstenite::tungstenite::Message;
 static LIMIT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)usage limit|limit reached|limit will reset|out of extra usage|reached your [a-z ]*limit").unwrap()
 });
+/// Claude Code's footer while it's working on a turn.
+static BUSY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)esc to interrupt").unwrap());
 static OAUTH_URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https://\S*oauth\S*").unwrap());
 static LOGIN_METHOD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)login method").unwrap());
 static NEEDS_LOGIN: LazyLock<Regex> = LazyLock::new(|| {
@@ -180,6 +182,15 @@ struct Login {
     prompt_enters: usize,
     url_sent: bool,
     code_prompted: bool,
+    /// Name to give Remote Control afterwards, read before /login (see rc_name).
+    rc_name: String,
+    /// The session had stopped at its usage limit, or was interrupted for the move: tell it
+    /// to continue once moved.
+    resume: bool,
+    /// /login typed (or not needed: already at the login screen).
+    typed: bool,
+    /// Escape sent to stop the turn in progress, so /login runs now instead of being queued.
+    interrupted: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -206,6 +217,11 @@ struct Live {
     rc_requested: Option<Instant>,
     /// Last time a "Yes" menu (skip-permissions warning, folder trust) was answered.
     last_menu_answer: Option<Instant>,
+    /// Name for the next /remote-control, when it isn't the tmux session's.
+    rc_name: Option<String>,
+    /// After a move: send "continue" once Remote Control is back on.
+    resume_after_rc: bool,
+    resume_at: Option<Instant>,
 }
 
 struct State {
@@ -359,6 +375,10 @@ fn prepare_config_dir(st: &State, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn project_key(dir: &Path) -> String {
+    dir.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+}
+
 /// Moves everything in `from` into `to`, recursing into directories; never overwrites.
 fn merge_dir(from: &Path, to: &Path) -> Result<()> {
     for entry in std::fs::read_dir(from)? {
@@ -376,8 +396,7 @@ fn merge_dir(from: &Path, to: &Path) -> Result<()> {
 
 /// Claude Code stores a folder's conversations in projects/<path with non-alphanumerics as '-'>.
 fn has_conversation(cfg_dir: &Path, dir: &Path) -> bool {
-    let key: String = dir.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    std::fs::read_dir(cfg_dir.join("projects").join(key))
+    std::fs::read_dir(cfg_dir.join("projects").join(project_key(dir)))
         .map(|rd| rd.flatten().any(|e| e.path().extension().is_some_and(|x| x == "jsonl")))
         .unwrap_or(false)
 }
@@ -420,13 +439,18 @@ fn start_session(st: &State, def: &SessionDef) -> Result<()> {
 
 /// tmux sessions with a Claude Code process anywhere under one of their panes.
 fn sessions_running_claude() -> HashSet<String> {
+    claude_pids().into_keys().collect()
+}
+
+/// tmux session name -> process id of the Claude Code running in it.
+fn claude_pids() -> HashMap<String, u32> {
     let panes = tmux::list_panes().unwrap_or_default();
     if panes.is_empty() {
-        return HashSet::new();
+        return HashMap::new();
     }
     // One `ps` for the whole machine (works on Linux and macOS).
     let Ok(out) = std::process::Command::new("ps").args(["-A", "-o", "pid=,ppid=,args="]).output() else {
-        return HashSet::new();
+        return HashMap::new();
     };
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut is_claude: HashSet<u32> = HashSet::new();
@@ -445,12 +469,12 @@ fn sessions_running_claude() -> HashSet<String> {
     }
     panes
         .into_iter()
-        .filter(|(_, root)| {
-            let mut stack = vec![*root];
+        .filter_map(|(name, root)| {
+            let mut stack = vec![root];
             let mut seen = 0;
             while let Some(p) = stack.pop() {
                 if is_claude.contains(&p) {
-                    return true;
+                    return Some((name, p));
                 }
                 seen += 1;
                 if seen > 500 {
@@ -458,9 +482,8 @@ fn sessions_running_claude() -> HashSet<String> {
                 }
                 stack.extend(children.get(&p).into_iter().flatten().copied());
             }
-            false
+            None
         })
-        .map(|(name, _)| name)
         .collect()
 }
 
@@ -535,6 +558,11 @@ fn supervise(st: &State) {
             l.rc_requested = None;
         }
         drive_login(st, &r.name, l, &screen, counts, def);
+        // A moved session that had stopped at its usage limit picks up where it left off.
+        if l.resume_at.is_some_and(|t| Instant::now() >= t) && l.rc_requested.is_none() && l.login.is_none() {
+            l.resume_at = None;
+            let _ = tmux::type_line(&r.name, "continue");
+        }
 
         view.push(SessionInfo {
             id: r.name.clone(),
@@ -591,7 +619,68 @@ fn supervise(st: &State) {
 /// start, so the session keeps one name in claude.ai across restarts and moves.
 fn request_rc(name: &str, l: &mut Live) {
     l.rc_requested = Some(Instant::now());
-    let _ = tmux::type_line(name, &format!("/remote-control {name}"));
+    let rc = l.rc_name.take().unwrap_or_else(|| name.to_string());
+    let _ = tmux::type_line(name, &format!("/remote-control {rc}"));
+    if std::mem::take(&mut l.resume_after_rc) {
+        l.resume_at = Some(Instant::now() + Duration::from_secs(8));
+    }
+}
+
+/// The name Remote Control should use after a move, so claude.ai shows the session under
+/// the name it had on the old account: one the user gave it (/rename, --name) wins; managed
+/// sessions were started as `--remote-control <tmux name>`; others were named by Claude Code
+/// after the conversation.
+fn rc_name(st: &State, name: &str, def: Option<&SessionDef>) -> String {
+    match (conversation_title(st, name, def), def) {
+        (Some((true, title)), _) => title,
+        (_, Some(_)) | (None, None) => name.to_string(),
+        (Some((false, title)), None) => title,
+    }
+}
+
+/// (set by the user, title) of the conversation running in tmux session `name`, from Claude
+/// Code's record of its process (<config>/sessions/<pid>.json) and the conversation's
+/// custom-title / ai-title entries.
+fn conversation_title(st: &State, name: &str, def: Option<&SessionDef>) -> Option<(bool, String)> {
+    let pid = *claude_pids().get(name)?;
+    let cfg_dir = match def {
+        Some(d) => session_config_dir(st, d),
+        None => process_config_dir(pid).unwrap_or_else(|| {
+            std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| st.home.join(".claude"))
+        }),
+    };
+    let clean = |t: &str| -> Option<String> {
+        let t: String = t.chars().filter(|c| !c.is_control()).take(80).collect();
+        let t = t.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
+    let rec: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(cfg_dir.join("sessions").join(format!("{pid}.json"))).ok()?).ok()?;
+    if rec["nameSource"] == "user" {
+        if let Some(n) = rec["name"].as_str().and_then(clean) {
+            return Some((true, n));
+        }
+    }
+    let (id, cwd) = (rec["sessionId"].as_str()?, rec["cwd"].as_str()?);
+    let log = std::fs::read_to_string(cfg_dir.join("projects").join(project_key(Path::new(cwd))).join(format!("{id}.jsonl"))).ok()?;
+    let (mut custom, mut ai) = (None, None);
+    for line in log.lines().filter(|l| l.contains("-title\"")) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        match v["type"].as_str() {
+            Some("custom-title") => custom = v["customTitle"].as_str().and_then(clean),
+            Some("ai-title") => ai = v["aiTitle"].as_str().and_then(clean),
+            _ => {}
+        }
+    }
+    custom.map(|t| (true, t)).or(ai.map(|t| (false, t)))
+}
+
+/// CLAUDE_CONFIG_DIR of a running process (Linux only).
+fn process_config_dir(pid: u32) -> Option<PathBuf> {
+    let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    env.split(|b| *b == 0)
+        .find_map(|kv| kv.strip_prefix(b"CLAUDE_CONFIG_DIR=".as_slice()))
+        .map(|v| PathBuf::from(String::from_utf8_lossy(v).into_owned()))
 }
 
 /// A select menu containing `option` is what the session is waiting on right now:
@@ -632,6 +721,20 @@ fn drive_login(st: &State, name: &str, l: &mut Live, screen: &str, c: Counts, de
 
     if let Some(login) = l.login.as_mut() {
         let b = login.base;
+        if !login.typed {
+            // Typed while Claude is working, /login would wait in the queue until the turn
+            // ends. Stop the turn (the session continues after the move), then sign in.
+            let busy = BUSY.is_match(&last_lines(screen, 8));
+            if busy && login.interrupted.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+                login.interrupted = Some(now);
+                login.resume = true;
+                let _ = tmux::key(name, "Escape");
+            } else if !busy {
+                login.typed = true;
+                let _ = tmux::type_line(name, "/login");
+            }
+            return;
+        }
         if !login.url_sent {
             // Answer each new method menu / first-run prompt with Enter (the default choice).
             if c.method.saturating_sub(b.method) > login.method_enters {
@@ -655,6 +758,8 @@ fn drive_login(st: &State, name: &str, l: &mut Live, screen: &str, c: Counts, de
 
         if login.url_sent && c.ok > b.ok {
             let account = login.account.clone();
+            l.rc_name = Some(std::mem::take(&mut login.rc_name));
+            l.resume_after_rc = login.resume;
             l.login = None;
             l.limit_base = c.limit; // old "limit reached" text no longer counts
             l.limited = false;
@@ -683,7 +788,7 @@ fn drive_login(st: &State, name: &str, l: &mut Live, screen: &str, c: Counts, de
             l.login = None;
             let _ = tmux::key(name, "Escape");
             let _ = tmux::restore_size(name);
-            st.status(name, "failed", Some("timed out".into()));
+            st.status(name, "failed", Some(format!("timed out. The session's screen ends with:\n{}", last_lines(screen, 6))));
         }
         return;
     }
@@ -721,12 +826,14 @@ fn login_start(st: &State, name: &str, account: String) -> Result<()> {
     // A session that has never logged in is sitting in first-run setup / the login screen.
     let fresh = st.def(name).is_some_and(|d| d.isolated && !has_credentials(&session_config_dir(st, &d)));
     let at_login_screen = fresh || LOGIN_METHOD.is_match(&last_lines(&screen, 8));
+    let rc = rc_name(st, name, st.def(name).as_ref());
     {
         let mut live = st.live.lock().unwrap();
         let l = live.entry(name.to_string()).or_default();
         if l.login.is_some() {
             bail!("a login is already in progress for '{name}'");
         }
+        let resume = l.limited;
         l.login = Some(Login {
             account,
             started: Instant::now(),
@@ -744,13 +851,15 @@ fn login_start(st: &State, name: &str, account: String) -> Result<()> {
             prompt_enters: 0,
             url_sent: false,
             code_prompted: false,
+            rc_name: rc,
+            resume,
+            typed: at_login_screen,
+            interrupted: None,
         });
     }
     // Wide window so the sign-in URL isn't wrapped across lines.
     tmux::widen(name)?;
-    if !at_login_screen {
-        tmux::type_line(name, "/login")?;
-    }
+    // /login is typed by drive_login, once the session isn't busy.
     Ok(())
 }
 
