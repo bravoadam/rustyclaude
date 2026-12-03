@@ -129,3 +129,9 @@ form.new .chk { flex: 1 1 100%; display: flex; gap: 6px; align-items: center; co
 form.new .chk input { flex: none; width: auto; }
 .nochk { display: inline-block; width: 0.7em; }
 .panel header { padding-top: 8px; }
+.sess .pick { flex: none; width: 14px; height: 14px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+#bulk { position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 14px; padding: 10px 12px;
+  border-radius: 10px; border: 1px solid var(--line); background: var(--panel); box-shadow: 0 6px 18px #0005; }
+.bulk-label { color: var(--muted); font-size: 12px; }
+.bulk-acct { display: inline-flex; align-items: center; gap: 6px; }
+.bulk-acct:hover { border-color: var(--c); }

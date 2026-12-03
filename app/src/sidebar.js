@@ -16,6 +16,8 @@ let hostsError = null;
 /** Account switches in progress, keyed "host/session": { host, session, accountId, accountName, sessionName, status, url } */
 const switches = new Map();
 const key = (host, session) => `${host}/${session}`;
+/** Sessions ticked for a bulk move, as "host/session" keys. */
+const picked = new Set();
 
 const call = (cmd, args) => invoke(cmd, args).catch((e) => flash(String(e)));
 const hostSend = (host, msg) => call('host_send', { host, msg });
@@ -33,7 +35,7 @@ function flash(msg, ok = false) {
 // ---- rendering --------------------------------------------------------------
 
 // Elements that are re-rendered often get an `html` property that skips identical HTML.
-for (const sel of ['#accounts', '#acct-list', '#switches', '#hosts']) {
+for (const sel of ['#accounts', '#acct-list', '#bulk', '#switches', '#hosts']) {
   Object.defineProperty($(sel), 'html', {
     set(v) {
       if (this.__html !== v) {
@@ -92,12 +94,32 @@ function ago(ts) {
 
 const newFormOpen = new Set();
 
+/** A session can be moved when it's running and not already being logged in or moved. */
+const movable = (host, s) => s.running && !s.logging_in && !switches.has(key(host, s.id));
+
 function renderSessionsPanel() {
+  // Drop picks that went away (session gone, stopped, or now being moved).
+  for (const k of picked) {
+    const i = k.indexOf('/');
+    const s = hosts[k.slice(0, i)]?.sessions.find((z) => z.id === k.slice(i + 1));
+    if (!s || !movable(k.slice(0, i), s)) picked.delete(k);
+  }
+  $('#bulk').hidden = !picked.size;
+  $('#bulk').html = picked.size ? `
+    <b>${picked.size} selected</b>
+    <span class="bulk-label">Move to</span>
+    ${state.accounts.map((a) => `<button class="mini bulk-acct" data-bulk-acct="${esc(a.id)}" style="--c:${esc(a.color)}">
+      <span class="avatar xs">${esc(initials(a.name))}</span>${esc(a.name)}</button>`).join('')}
+    <button class="mini" data-bulk-clear>Clear</button>` : '';
+
+  const ahead = (w) => [...switches.values()].filter((z) => z.accountId === w.accountId && (z.status === 'starting' || z.status === 'approve')).length
+    + [...switches.values()].filter((z) => z.accountId === w.accountId && z.status === 'queued').indexOf(w);
   $('#switches').html = [...switches.values()].map((w) => `
     <div class="switch" data-key="${esc(key(w.host, w.session))}">
       <div class="switch-text">
         <b>${esc(w.sessionName)}</b> → <b>${esc(w.accountName)}</b>:
-        ${w.status === 'starting' ? 'starting login on the host…'
+        ${w.status === 'queued' ? `waiting for the ${ahead(w) === 1 ? 'move' : `${ahead(w)} moves`} ahead of it`
+          : w.status === 'starting' ? 'starting login on the host…'
           : w.status === 'approve' ? `approve in the <b>${esc(w.accountName)}</b> tab (click Authorize). The code is sent back automatically.`
           : w.status === 'sent' ? 'code sent, finishing sign-in…'
           : esc(w.status)}
@@ -117,7 +139,12 @@ function renderSessionsPanel() {
         !s.managed ? '<span class="pill" title="Started by hand. Right-click → Manage to autostart it.">unmanaged</span>' : '',
         s.managed && !s.autostart ? '<span class="pill" title="Won\'t start automatically">manual</span>' : '',
       ].join('');
+      const k = key(name, s.id);
+      const pick = movable(name, s)
+        ? `<input type="checkbox" class="pick" data-pick="${esc(k)}" ${picked.has(k) ? 'checked' : ''} title="Select to move with others" />`
+        : '<span class="pick"></span>';
       return `<li class="sess ${s.running ? '' : 'dead'} ${s.limited ? 'limited' : ''} ${s.needs_login && s.running ? 'nologin' : ''}" data-host="${esc(name)}" data-session="${esc(s.id)}" title="${esc(s.cwd)}">
+        ${pick}
         <span class="dot"></span>
         <span class="s-main">
           <span class="s-name">${esc(s.name)}</span>
@@ -217,20 +244,56 @@ document.addEventListener('contextmenu', (e) => {
 
 // ---- account switching ------------------------------------------------------------
 
+// Each move is approved in the target account's tab, which shows one sign-in page at a
+// time, so moves to the same account run one after another: the next starts once the
+// previous one's code has been sent.
 function startSwitch(host, s, account) {
-  if (!account) return;
-  switches.set(key(host, s.id), { host, session: s.id, accountId: account.id, accountName: account.name, sessionName: s.name, status: 'starting' });
-  hostSend(host, { type: 'login_start', session: s.id, account: account.name });
+  if (!account || switches.has(key(host, s.id))) return;
+  switches.set(key(host, s.id), { host, session: s.id, accountId: account.id, accountName: account.name, sessionName: s.name, status: 'queued' });
+  pumpSwitches();
   render();
 }
+
+function pumpSwitches() {
+  const busy = new Set([...switches.values()].filter((w) => w.status === 'starting' || w.status === 'approve').map((w) => w.accountId));
+  for (const w of switches.values()) {
+    if (w.status !== 'queued' || busy.has(w.accountId)) continue;
+    busy.add(w.accountId);
+    w.status = 'starting';
+    hostSend(w.host, { type: 'login_start', session: w.session, account: w.accountName });
+  }
+}
+
+function moveMany(account) {
+  const keys = [...picked];
+  picked.clear();
+  for (const k of keys) {
+    const i = k.indexOf('/');
+    const host = k.slice(0, i);
+    const s = hosts[host]?.sessions.find((z) => z.id === k.slice(i + 1));
+    // Already on that account (and logged in): nothing to do.
+    if (!s || (!s.needs_login && String(s.account).toLowerCase() === account.name.toLowerCase())) continue;
+    startSwitch(host, s, account);
+  }
+  render();
+}
+
+$('#bulk').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  if (b.hasAttribute('data-bulk-clear')) { picked.clear(); render(); return; }
+  const account = state.accounts.find((a) => a.id === b.dataset.bulkAcct);
+  if (account) moveMany(account);
+});
 
 function endSwitch(host, session, ok, message) {
   const w = switches.get(key(host, session));
   if (!w) return;
   switches.delete(key(host, session));
-  call('cancel_oauth', { session });
+  if (w.status !== 'queued') call('cancel_oauth', { session });
   if (ok) notify(`"${w.sessionName}" is now on ${w.accountName}`, 'Logged in. The session continues on this account.');
   else notify(`Couldn't log "${w.sessionName}" in to ${w.accountName}`, message || 'The login failed.');
+  pumpSwitches();
   render();
 }
 
@@ -238,6 +301,7 @@ $('#switches').addEventListener('click', (e) => {
   if (!e.target.closest('[data-cancel-switch]')) return;
   const w = switches.get(e.target.closest('.switch').dataset.key);
   if (w) {
+    if (w.status === 'queued') { switches.delete(key(w.host, w.session)); render(); return; }
     hostSend(w.host, { type: 'login_cancel', session: w.session });
     endSwitch(w.host, w.session, false, 'Cancelled');
   }
@@ -249,12 +313,13 @@ $('#switches').addEventListener('submit', (e) => {
   if (!w || !code) return;
   hostSend(w.host, { type: 'login_code', session: w.session, code });
   w.status = 'sent';
+  pumpSwitches();
   render();
 });
 
 listen('oauth-captured', ({ payload: { host, session } }) => {
   const w = switches.get(key(host, session));
-  if (w) { w.status = 'sent'; render(); }
+  if (w) { w.status = 'sent'; pumpSwitches(); render(); }
 });
 
 // ---- hosts ---------------------------------------------------------------------
@@ -309,6 +374,12 @@ $('#hosts').addEventListener('click', (e) => {
     const r = t.getBoundingClientRect();
     openMenu(r.left, r.bottom + 4, li.dataset.host, li.dataset.session);
   }
+});
+$('#hosts').addEventListener('change', (e) => {
+  const k = e.target.dataset?.pick;
+  if (!k) return;
+  if (e.target.checked) picked.add(k); else picked.delete(k);
+  render();
 });
 $('#hosts').addEventListener('submit', (e) => {
   e.preventDefault();

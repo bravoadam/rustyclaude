@@ -785,7 +785,15 @@ fn oauth_capture(app: &AppHandle, account: &str, url: &Url) {
     let (app, account) = (app.clone(), account.to_string());
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(2500));
-        let start = app.state::<Shared>().lock().unwrap().cfg.start_url.clone();
+        let start = {
+            let st = app.state::<Shared>();
+            let st = st.lock().unwrap();
+            // The next queued move has already opened its sign-in page here.
+            if st.pending_oauth.contains_key(&account) {
+                return;
+            }
+            st.cfg.start_url.clone()
+        };
         if let (Some(wv), Ok(u)) = (app.get_webview(&format!("acct-{account}")), start.parse::<Url>()) {
             let _ = wv.navigate(u);
         }

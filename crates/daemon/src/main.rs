@@ -983,7 +983,17 @@ async fn handle(stream: TcpStream, st: Arc<State>) -> Result<()> {
                         let _ = out2.send(DaemonMsg::SessionStarted { session: info });
                     }
                     ClientMsg::SessionAction { session, action: a } => action(&st2, &session, &a)?,
-                    ClientMsg::LoginStart { session, account } => login_start(&st2, &session, account)?,
+                    ClientMsg::LoginStart { session, account } => {
+                        // Report the failure against the session, so the app can move on to the
+                        // next queued move. Not when another login is running: that one isn't over.
+                        let busy = st2.live.lock().unwrap().get(&session).is_some_and(|l| l.login.is_some());
+                        if let Err(e) = login_start(&st2, &session, account) {
+                            if busy {
+                                return Err(e);
+                            }
+                            st2.status(&session, "failed", Some(format!("{e:#}")));
+                        }
+                    }
                     ClientMsg::LoginCode { session, code } => {
                         let active = st2.live.lock().unwrap().get(&session).is_some_and(|l| l.login.is_some());
                         if !active {
