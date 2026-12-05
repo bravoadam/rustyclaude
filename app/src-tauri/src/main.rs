@@ -251,6 +251,23 @@ fn set_visible(wv: &tauri::Webview, visible: bool) {
     }
     shown.insert(wv.label().to_string(), visible);
     let _ = if visible { wv.show() } else { wv.hide() };
+    // Linux: a page shown again could keep the height it had when it was hidden, which cut
+    // off claude.ai's message box at the bottom until the window was resized. Resizing it
+    // once more after it's shown makes Chromium take the current size.
+    #[cfg(target_os = "linux")]
+    if visible {
+        let wv = wv.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            let wv2 = wv.clone();
+            let _ = wv.app_handle().run_on_main_thread(move || {
+                let (Ok(size), Some(scale)) = (wv2.size(), wv2.window().scale_factor().ok()) else { return };
+                let s = size.to_logical::<f64>(scale);
+                let _ = wv2.set_size(LogicalSize::new(s.width, (s.height - 1.0).max(1.0)));
+                let _ = wv2.set_size(LogicalSize::new(s.width, s.height));
+            });
+        });
+    }
 }
 
 fn host_allowed_in_app(url: &Url) -> bool {

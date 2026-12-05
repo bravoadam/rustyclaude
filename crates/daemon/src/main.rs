@@ -438,10 +438,6 @@ fn start_session(st: &State, def: &SessionDef) -> Result<()> {
 }
 
 /// tmux sessions with a Claude Code process anywhere under one of their panes.
-fn sessions_running_claude() -> HashSet<String> {
-    claude_pids().into_keys().collect()
-}
-
 /// tmux session name -> process id of the Claude Code running in it.
 fn claude_pids() -> HashMap<String, u32> {
     let panes = tmux::list_panes().unwrap_or_default();
@@ -490,7 +486,8 @@ fn claude_pids() -> HashMap<String, u32> {
 /// One supervision pass: (re)start sessions, read screens, drive logins, push changes.
 fn supervise(st: &State) {
     let defs_now = st.cfg.lock().unwrap().sessions.clone();
-    let with_claude = sessions_running_claude();
+    let pids = claude_pids();
+    let with_claude: HashSet<String> = pids.keys().cloned().collect();
     // Unmanaged tmux sessions only matter if they're running Claude Code.
     let running: Vec<tmux::Running> = tmux::list_sessions()
         .unwrap_or_default()
@@ -564,10 +561,17 @@ fn supervise(st: &State) {
             let _ = tmux::type_line(&r.name, "continue");
         }
 
+        // What the session is actually signed in to beats what the last move recorded: a
+        // login can end on another account than the one asked for.
+        let cfg_dir = match def {
+            Some(d) if d.isolated => Some(session_config_dir(st, d)),
+            _ => pids.get(&r.name).and_then(|p| process_config_dir(*p)),
+        };
+        let signed_in = if l.needs_login || l.login.is_some() { None } else { signed_in_email(&claude_json(st, cfg_dir.as_deref())) };
         view.push(SessionInfo {
             id: r.name.clone(),
             name: r.name.clone(),
-            account: def.and_then(|d| d.account.clone()).or_else(|| l.account.clone()).unwrap_or_else(|| {
+            account: signed_in.or_else(|| def.and_then(|d| d.account.clone())).or_else(|| l.account.clone()).unwrap_or_else(|| {
                 if l.needs_login { "not logged in" } else { "unknown" }.into()
             }),
             cwd: def.map(|d| d.dir.clone()).unwrap_or_else(|| r.path.clone()),
@@ -673,6 +677,37 @@ fn conversation_title(st: &State, name: &str, def: Option<&SessionDef>) -> Optio
         }
     }
     custom.map(|t| (true, t)).or(ai.map(|t| (false, t)))
+}
+
+/// The account a Claude Code config is signed in to (oauthAccount.emailAddress in its
+/// .claude.json), cached by modification time: the file is large and read every pass.
+fn signed_in_email(json: &Path) -> Option<String> {
+    static CACHE: LazyLock<Mutex<HashMap<PathBuf, (std::time::SystemTime, Option<String>)>>> = LazyLock::new(Default::default);
+    let mtime = std::fs::metadata(json).and_then(|m| m.modified()).ok()?;
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((t, email)) = cache.get(json) {
+        if *t == mtime {
+            return email.clone();
+        }
+    }
+    let email = std::fs::read_to_string(json)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v["oauthAccount"]["emailAddress"].as_str().map(String::from));
+    cache.insert(json.to_path_buf(), (mtime, email.clone()));
+    email
+}
+
+/// Where Claude Code keeps .claude.json for a config dir: inside it when the dir was set
+/// with CLAUDE_CONFIG_DIR (always for isolated sessions), else next to ~/.claude.
+fn claude_json(st: &State, cfg_dir: Option<&Path>) -> PathBuf {
+    match cfg_dir {
+        Some(d) => d.join(".claude.json"),
+        None => match std::env::var_os("CLAUDE_CONFIG_DIR") {
+            Some(d) => PathBuf::from(d).join(".claude.json"),
+            None => st.home.join(".claude.json"),
+        },
+    }
 }
 
 /// CLAUDE_CONFIG_DIR of a running process (Linux only).
