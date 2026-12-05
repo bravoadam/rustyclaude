@@ -437,8 +437,7 @@ fn start_session(st: &State, def: &SessionDef) -> Result<()> {
     Ok(())
 }
 
-/// tmux sessions with a Claude Code process anywhere under one of their panes.
-/// tmux session name -> process id of the Claude Code running in it.
+/// tmux session name -> process id of the Claude Code running anywhere under its panes.
 fn claude_pids() -> HashMap<String, u32> {
     let panes = tmux::list_panes().unwrap_or_default();
     if panes.is_empty() {
