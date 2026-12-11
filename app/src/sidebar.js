@@ -260,6 +260,7 @@ function pumpSwitches() {
     if (w.status !== 'queued' || busy.has(w.accountId)) continue;
     busy.add(w.accountId);
     w.status = 'starting';
+    w.started = Date.now();
     hostSend(w.host, { type: 'login_start', session: w.session, account: w.accountName });
   }
 }
@@ -328,6 +329,12 @@ const hostOf = (name) => (hosts[name] ??= { status: 'connecting', sessions: [] }
 
 listen('host-status', ({ payload: { host, status, error } }) => {
   Object.assign(hostOf(host), { status, error });
+  // A move in progress on a host that dropped can't finish: end it so the session can be moved again.
+  if (status !== 'connected') {
+    for (const w of [...switches.values()]) {
+      if (w.host === host && w.status !== 'queued') endSwitch(host, w.session, false, `Lost the connection to ${host}`);
+    }
+  }
   render();
 });
 
@@ -338,6 +345,13 @@ listen('daemon-msg', ({ payload: { host, msg } }) => {
     case 'sessions': {
       const before = new Set(h.sessions.filter((s) => s.limited).map((s) => s.id));
       h.sessions = msg.sessions;
+      // A move the host no longer reports as logging in (it failed, or the daemon restarted)
+      // would otherwise block the session and every later move to that account.
+      for (const w of [...switches.values()]) {
+        if (w.host !== host || w.status === 'queued' || Date.now() - (w.started ?? 0) < 20000) continue;
+        const s = msg.sessions.find((z) => z.id === w.session);
+        if (!s || !s.logging_in) endSwitch(host, w.session, false, s ? 'The host is no longer signing this session in' : 'The session is gone');
+      }
       for (const s of msg.sessions) {
         if (s.limited && s.running && !before.has(s.id)) {
           notify(`"${s.name}" hit its usage limit`, `On ${host} (${s.account}). Right-click it in Host Sessions to move it.`);
