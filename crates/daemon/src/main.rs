@@ -222,6 +222,10 @@ struct Live {
     /// After a move: send "continue" once Remote Control is back on.
     resume_after_rc: bool,
     resume_at: Option<Instant>,
+    /// Remote Control is wanted: /remote-control gets typed once the session is idle, and
+    /// typed again if its confirmation menu never shows (the keystrokes were lost).
+    rc_want: bool,
+    rc_tries: u8,
 }
 
 struct State {
@@ -544,14 +548,33 @@ fn supervise(st: &State) {
             let _ = choose(&r.name, &screen, option);
         }
         // Our own /remote-control: confirm "Enable Remote Control" (no footer on this menu).
-        if l.rc_requested.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+        if l.rc_requested.is_some_and(|t| t.elapsed() < Duration::from_secs(15)) {
             let tail = last_lines(&screen, 8);
             if RC_ENABLE.is_match(&tail) && tail.lines().any(|ln| CURSOR.is_match(ln)) {
                 l.rc_requested = None;
+                l.rc_want = false;
+                l.rc_name = None;
                 let _ = choose(&r.name, &screen, &RC_ENABLE);
+                if std::mem::take(&mut l.resume_after_rc) {
+                    l.resume_at = Some(Instant::now() + Duration::from_secs(8));
+                }
             }
-        } else {
-            l.rc_requested = None;
+        } else if l.rc_requested.take().is_some() && l.rc_tries >= 3 {
+            // No menu after three tries: give up rather than keep typing into the session.
+            l.rc_want = false;
+            l.resume_after_rc = false;
+        }
+        // Type /remote-control only when nothing else is on screen: while Claude is working or
+        // a prompt is open, the keystrokes get queued as a message or swallowed by the prompt.
+        if l.rc_want && l.rc_requested.is_none() && l.login.is_none() && l.settle_until.is_none() {
+            let tail = last_lines(&screen, 8);
+            let idle = !BUSY.is_match(&tail) && !MENU_FOOTER.is_match(&tail) && !tail.lines().any(|ln| CURSOR.is_match(ln) && ln.contains(". "));
+            if idle {
+                l.rc_tries += 1;
+                l.rc_requested = Some(Instant::now());
+                let rc = l.rc_name.clone().unwrap_or_else(|| r.name.clone());
+                let _ = tmux::type_line(&r.name, &format!("/remote-control {rc}"));
+            }
         }
         drive_login(st, &r.name, l, &screen, counts, def);
         // A moved session that had stopped at its usage limit picks up where it left off.
@@ -620,13 +643,10 @@ fn supervise(st: &State) {
 /// Types /remote-control and remembers it, so its confirmation menu gets answered.
 /// Passes the tmux session name, the same name `--remote-control <name>` uses at
 /// start, so the session keeps one name in claude.ai across restarts and moves.
-fn request_rc(name: &str, l: &mut Live) {
-    l.rc_requested = Some(Instant::now());
-    let rc = l.rc_name.take().unwrap_or_else(|| name.to_string());
-    let _ = tmux::type_line(name, &format!("/remote-control {rc}"));
-    if std::mem::take(&mut l.resume_after_rc) {
-        l.resume_at = Some(Instant::now() + Duration::from_secs(8));
-    }
+fn request_rc(_name: &str, l: &mut Live) {
+    l.rc_want = true;
+    l.rc_tries = 0;
+    l.rc_requested = None;
 }
 
 /// The name Remote Control should use after a move, so claude.ai shows the session under
