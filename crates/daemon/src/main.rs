@@ -51,6 +51,9 @@ static BYPASS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)yes, i accept
 /// the session, so it's trusted.
 static TRUST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)yes, i trust this folder").unwrap());
 /// Confirmation menu shown by /remote-control (option 1 is the default).
+/// /remote-control while Remote Control is already on: a menu to disconnect or keep it.
+static RC_ON_MENU: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)disconnect this session").unwrap());
+static RC_YES_NO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)enable remote control\? \(y/n\)").unwrap());
 static RC_ENABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)enable remote control").unwrap());
 /// The selected line of an Ink select menu.
 static CURSOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*❯").unwrap());
@@ -191,6 +194,8 @@ struct Login {
     typed: bool,
     /// Escape sent to stop the turn in progress, so /login runs now instead of being queued.
     interrupted: Option<Instant>,
+    /// Remote Control connection before the move: it belongs to the old account.
+    old_bridge: Option<String>,
 }
 
 #[derive(Default)]
@@ -226,6 +231,9 @@ struct Live {
     /// typed again if its confirmation menu never shows (the keystrokes were lost).
     rc_want: bool,
     rc_tries: u8,
+    rc_since: Option<Instant>,
+    /// A Remote Control connection that doesn't count (the old account's).
+    rc_old_bridge: Option<String>,
 }
 
 struct State {
@@ -547,38 +555,10 @@ fn supervise(st: &State) {
             l.last_menu_answer = Some(Instant::now());
             let _ = choose(&r.name, &screen, option);
         }
-        // Our own /remote-control: confirm "Enable Remote Control" (no footer on this menu).
-        if l.rc_requested.is_some_and(|t| t.elapsed() < Duration::from_secs(15)) {
-            let tail = last_lines(&screen, 8);
-            if RC_ENABLE.is_match(&tail) && tail.lines().any(|ln| CURSOR.is_match(ln)) {
-                l.rc_requested = None;
-                l.rc_want = false;
-                l.rc_name = None;
-                let _ = choose(&r.name, &screen, &RC_ENABLE);
-                if std::mem::take(&mut l.resume_after_rc) {
-                    l.resume_at = Some(Instant::now() + Duration::from_secs(8));
-                }
-            }
-        } else if l.rc_requested.take().is_some() && l.rc_tries >= 3 {
-            // No menu after three tries: give up rather than keep typing into the session.
-            l.rc_want = false;
-            l.resume_after_rc = false;
-        }
-        // Type /remote-control only when nothing else is on screen: while Claude is working or
-        // a prompt is open, the keystrokes get queued as a message or swallowed by the prompt.
-        if l.rc_want && l.rc_requested.is_none() && l.login.is_none() && l.settle_until.is_none() {
-            let tail = last_lines(&screen, 8);
-            let idle = !BUSY.is_match(&tail) && !MENU_FOOTER.is_match(&tail) && !tail.lines().any(|ln| CURSOR.is_match(ln) && ln.contains(". "));
-            if idle {
-                l.rc_tries += 1;
-                l.rc_requested = Some(Instant::now());
-                let rc = l.rc_name.clone().unwrap_or_else(|| r.name.clone());
-                let _ = tmux::type_line(&r.name, &format!("/remote-control {rc}"));
-            }
-        }
+        drive_rc(st, &r.name, l, &screen, def, &pids);
         drive_login(st, &r.name, l, &screen, counts, def);
         // A moved session that had stopped at its usage limit picks up where it left off.
-        if l.resume_at.is_some_and(|t| Instant::now() >= t) && l.rc_requested.is_none() && l.login.is_none() {
+        if l.resume_at.is_some_and(|t| Instant::now() >= t) && !l.rc_want && l.login.is_none() {
             l.resume_at = None;
             let _ = tmux::type_line(&r.name, "continue");
         }
@@ -647,6 +627,89 @@ fn request_rc(_name: &str, l: &mut Live) {
     l.rc_want = true;
     l.rc_tries = 0;
     l.rc_requested = None;
+    l.rc_since = Some(Instant::now());
+}
+
+/// Claude Code's Remote Control session id for the session's process, from its record
+/// (<config>/sessions/<pid>.json). Outer None: no record to read.
+fn bridge_id(st: &State, name: &str, def: Option<&SessionDef>, pids: &HashMap<String, u32>) -> Option<Option<String>> {
+    let pid = *pids.get(name)?;
+    let cfg_dir = match def {
+        Some(d) => session_config_dir(st, d),
+        None => process_config_dir(pid).unwrap_or_else(|| {
+            std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| st.home.join(".claude"))
+        }),
+    };
+    let rec: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(cfg_dir.join("sessions").join(format!("{pid}.json"))).ok()?).ok()?;
+    Some(rec["bridgeSessionId"].as_str().filter(|s| !s.is_empty()).map(str::to_string))
+}
+
+/// Keeps working until Remote Control is really connected, under the account the session
+/// is signed in to now. Typing /remote-control once isn't enough: it's lost while Claude
+/// is busy or a prompt is open, and a connection left over from before a move only gets
+/// a "Disconnect / Continue" menu, not a new connection.
+fn drive_rc(st: &State, name: &str, l: &mut Live, screen: &str, def: Option<&SessionDef>, pids: &HashMap<String, u32>) {
+    if !l.rc_want || l.login.is_some() || l.settle_until.is_some() {
+        return;
+    }
+    let now = Instant::now();
+    if l.rc_since.is_some_and(|t| t.elapsed() > Duration::from_secs(600)) {
+        eprintln!("{name}: Remote Control didn't connect in 10 minutes; giving up");
+        l.rc_want = false;
+        l.resume_after_rc = false;
+        return;
+    }
+    let tail = last_lines(screen, 8);
+    // The footer's "/rc" (not "/rc reconnecting" or "/rc failed") means connected.
+    let footer_on = last_lines(screen, 2).lines().any(|ln| ln.trim_end().ends_with("/rc"));
+    let connected = match bridge_id(st, name, def, pids) {
+        Some(Some(b)) => footer_on && l.rc_old_bridge.as_deref() != Some(b.as_str()),
+        Some(None) => false,
+        None => footer_on,
+    };
+    let recent = l.rc_requested.is_some_and(|t| t.elapsed() < Duration::from_secs(4));
+    if connected {
+        if RC_ON_MENU.is_match(&tail) {
+            let _ = tmux::key(name, "Escape");
+        }
+        l.rc_want = false;
+        l.rc_requested = None;
+        l.rc_name = None;
+        l.rc_old_bridge = None;
+        if std::mem::take(&mut l.resume_after_rc) {
+            l.resume_at = Some(now + Duration::from_secs(8));
+        }
+        return;
+    }
+    if recent {
+        return;
+    }
+    if RC_ON_MENU.is_match(&tail) {
+        // On, but not a connection that counts (the old account's): drop it, then reconnect.
+        l.rc_requested = Some(now);
+        let _ = choose(name, screen, &RC_ON_MENU);
+    } else if RC_YES_NO.is_match(&tail) {
+        l.rc_requested = Some(now);
+        let _ = tmux::type_line(name, "y");
+    } else if RC_ENABLE.is_match(&tail) && tail.lines().any(|ln| CURSOR.is_match(ln)) {
+        l.rc_requested = Some(now);
+        let _ = choose(name, screen, &RC_ENABLE);
+    } else {
+        // Type it only when nothing else is on screen: while Claude is working or a prompt
+        // is open, the keystrokes get queued as a message or swallowed by the prompt.
+        let idle = !BUSY.is_match(&tail)
+            && !MENU_FOOTER.is_match(&tail)
+            && !tail.to_lowercase().contains("enter to select")
+            && !tail.to_lowercase().contains("esc to close");
+        let due = l.rc_requested.is_none_or(|t| t.elapsed() > Duration::from_secs(20));
+        if idle && due {
+            l.rc_tries += 1;
+            l.rc_requested = Some(now);
+            let rc = l.rc_name.clone().unwrap_or_else(|| name.to_string());
+            let _ = tmux::type_line(name, &format!("/remote-control {rc}"));
+        }
+    }
 }
 
 /// The name Remote Control should use after a move, so claude.ai shows the session under
@@ -814,6 +877,7 @@ fn drive_login(st: &State, name: &str, l: &mut Live, screen: &str, c: Counts, de
             let account = login.account.clone();
             l.rc_name = Some(std::mem::take(&mut login.rc_name));
             l.resume_after_rc = login.resume;
+            l.rc_old_bridge = login.old_bridge.take();
             l.login = None;
             l.limit_base = c.limit; // old "limit reached" text no longer counts
             l.limited = false;
@@ -881,6 +945,7 @@ fn login_start(st: &State, name: &str, account: String) -> Result<()> {
     let fresh = st.def(name).is_some_and(|d| d.isolated && !has_credentials(&session_config_dir(st, &d)));
     let at_login_screen = fresh || LOGIN_METHOD.is_match(&last_lines(&screen, 8));
     let rc = rc_name(st, name, st.def(name).as_ref());
+    let old_bridge = bridge_id(st, name, st.def(name).as_ref(), &claude_pids()).flatten();
     {
         let mut live = st.live.lock().unwrap();
         let l = live.entry(name.to_string()).or_default();
@@ -909,6 +974,7 @@ fn login_start(st: &State, name: &str, account: String) -> Result<()> {
             resume,
             typed: at_login_screen,
             interrupted: None,
+            old_bridge,
         });
     }
     // Wide window so the sign-in URL isn't wrapped across lines.
