@@ -78,7 +78,13 @@ fn is_claude_code_authorize(u: &Url) -> bool {
     u.scheme() == "https"
         && matches!(u.host_str(), Some("claude.ai" | "claude.com"))
         && u.path().ends_with("/oauth/authorize")
-        && u.query_pairs().any(|(k, v)| k == "client_id" && v == CLAUDE_CODE_CLIENT_ID)
+        && match u.query_pairs().find(|(k, _)| k == "client_id") {
+            Some((_, v)) => v == CLAUDE_CODE_CLIENT_ID,
+            // Newer Claude Code prints a short link (`authorize?z-…`) that carries its
+            // parameters packed, without a readable client_id. The page is only approved
+            // while the daemon's own sign-in for this tab is pending (see auto_pending).
+            None => u.query_pairs().next().is_some_and(|(k, v)| k.starts_with("z-") && v.is_empty()),
+        }
 }
 
 #[derive(Default)]
