@@ -609,6 +609,16 @@ fn supervise(st: &State) {
     }
     view.sort_by(|a, b| a.name.cmp(&b.name));
 
+    // Tells deploy/update-daemon.sh to hold the restart until no move is signing in.
+    let marker = st.home.join(".config/rustyclaude/login-active");
+    if view.iter().any(|s| s.logging_in) {
+        if !marker.exists() {
+            let _ = std::fs::write(&marker, b"");
+        }
+    } else if marker.exists() {
+        let _ = std::fs::remove_file(&marker);
+    }
+
     let changed = {
         let mut cur = st.view.lock().unwrap();
         let changed = serde_json::to_string(&*cur).ok() != serde_json::to_string(&view).ok();
@@ -992,8 +1002,32 @@ fn login_cancel(st: &State, name: &str) {
     }
 }
 
+/// Starts deploy/update-daemon.sh from the checkout this daemon was built in, outside
+/// the daemon's own service so the restart at its end doesn't cut it off.
+fn start_update() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    // <repo>/target/release/rustyclaude-daemon
+    let repo = exe.ancestors().nth(3).context("can't locate the checkout")?;
+    let script = repo.join("deploy/update-daemon.sh");
+    anyhow::ensure!(script.exists(), "{} not found", script.display());
+    let unit = std::process::Command::new("systemctl")
+        .args(["--user", "start", "--no-block", "rustyclaude-update.service"])
+        .status();
+    if unit.is_ok_and(|s| s.success()) {
+        return Ok(());
+    }
+    // Installed before the update service existed.
+    std::process::Command::new("systemd-run")
+        .args(["--user", "--collect", "--unit", "rustyclaude-update-now"])
+        .arg(&script)
+        .status()
+        .context("systemd-run")?;
+    Ok(())
+}
+
 fn action(st: &State, name: &str, action: &str) -> Result<()> {
     match action {
+        "update_daemon" => start_update()?,
         "start" => {
             st.update_def(name, |d| d.stopped = false);
             let def = st.def(name).context("not a managed session")?;

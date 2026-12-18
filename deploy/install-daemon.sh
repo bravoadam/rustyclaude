@@ -2,12 +2,20 @@
 # Installs rustyclaude-daemon as a systemd user service for the current user.
 #
 # Usage: ./deploy/install-daemon.sh [bind-ip] [port]
-#   bind-ip  default: asks, offering this machine's addresses (LAN, Tailscale, ...)
+#   bind-ip  default: the address used before, else asks, offering this machine's
+#            addresses (LAN, Tailscale, ...)
 #   port     default: the port this user used before, else the first free one from 7878
+#
+# Also installs rustyclaude-update.timer, which runs deploy/update-daemon.sh hourly so
+# the daemon keeps up with this checkout's branch.
+#
+# ./deploy/install-daemon.sh --unit-only  rewrites the service files from the saved
+# settings without building, asking or restarting (used by update-daemon.sh).
 #
 # Several users on one machine each get their own daemon, port and token.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+UNIT_ONLY=; [ "${1:-}" = --unit-only ] && { UNIT_ONLY=1; shift; }
 
 command -v tmux >/dev/null || { echo "Install tmux first:  sudo apt install -y tmux"; exit 1; }
 CLAUDE_BIN="$(command -v claude || true)"
@@ -53,6 +61,12 @@ choose_ip() {
 }
 if [ -n "${1:-}" ]; then
   BIND_IP="$1"
+elif [ -s "$CONF_DIR/bind" ]; then
+  BIND_IP="$(cat "$CONF_DIR/bind")"
+elif [ -f "$UNIT" ] && grep -qoE -- '--bind [0-9.]+:' "$UNIT"; then
+  BIND_IP="$(grep -oE -- '--bind [0-9.]+:' "$UNIT" | sed 's/--bind //; s/:$//')"
+elif [ -n "$UNIT_ONLY" ]; then
+  echo "No saved address; run ./deploy/install-daemon.sh once by hand."; exit 1
 elif [ -t 0 ] || [ -r /dev/tty ]; then
   BIND_IP="$(choose_ip)"
 else
@@ -61,6 +75,7 @@ fi
 # The address clients connect to (0.0.0.0 isn't one).
 URL_IP="$BIND_IP"; [ "$BIND_IP" = 0.0.0.0 ] && URL_IP="$(hostname -I | awk '{print $1}')"
 [[ "$BIND_IP" =~ ^[0-9]+(\.[0-9]+){3}$ ]] || { echo "Not an IPv4 address: $BIND_IP"; exit 1; }
+echo "$BIND_IP" > "$CONF_DIR/bind"
 
 port_in_use() { [ -n "$(ss -ltnH "sport = :$1" 2>/dev/null)" ]; }
 
@@ -77,8 +92,10 @@ else
 fi
 echo "$PORT" > "$CONF_DIR/port"
 
-echo "Building daemon…"
-cargo build --release -p rustyclaude-daemon
+if [ -z "$UNIT_ONLY" ]; then
+  echo "Building daemon…"
+  cargo build --release -p rustyclaude-daemon
+fi
 
 if [ ! -f "$CONF_DIR/token" ]; then
   head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$CONF_DIR/token"
@@ -97,10 +114,39 @@ Environment=PATH=$(dirname "$CLAUDE_BIN"):/usr/local/bin:/usr/bin:/bin
 ExecStart=$PWD/target/release/rustyclaude-daemon --bind $BIND_IP:$PORT --claude $CLAUDE_BIN
 Restart=always
 RestartSec=5
+# Restarting the daemon (updates) must not take its tmux server, and every Claude
+# session in it, down with it.
+KillMode=process
 
 [Install]
 WantedBy=default.target
 UNITFILE
+
+cat > "$UNIT_DIR/rustyclaude-update.service" <<UNITFILE
+[Unit]
+Description=Update the RustyClaude daemon from git
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=$(dirname "$CLAUDE_BIN"):$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=$PWD/deploy/update-daemon.sh
+UNITFILE
+
+cat > "$UNIT_DIR/rustyclaude-update.timer" <<UNITFILE
+[Unit]
+Description=Check for RustyClaude daemon updates hourly
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=1h
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target
+UNITFILE
+
+[ -n "$UNIT_ONLY" ] && exit 0
 
 # Linger keeps this user's services running without a login, and starts the user's
 # systemd instance now. Do it first: shells from `su`/`sudo -u` have no user bus otherwise.
@@ -119,6 +165,7 @@ fi
 
 systemctl --user daemon-reload
 systemctl --user enable rustyclaude >/dev/null
+systemctl --user enable --now rustyclaude-update.timer >/dev/null
 systemctl --user restart rustyclaude
 
 # Make sure it actually came up (e.g. the port isn't held by someone else's daemon).

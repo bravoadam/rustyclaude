@@ -168,6 +168,7 @@ function renderSessionsPanel() {
         <b class="host-name">${esc(name)}</b>
         <span class="host-url">${esc(h.url)}</span>
         <button class="mini" data-new="${esc(name)}" ${h.status === 'connected' ? '' : 'disabled'}>New session</button>
+        <button class="mini" data-update="${esc(name)}" ${h.status === 'connected' ? '' : 'disabled'} title="Pull the latest daemon from git, rebuild and restart it. Sessions keep running.">Update</button>
       </div>
       ${h.status !== 'connected' && h.error ? `<div class="host-err">${esc(h.error)}</div>` : ''}
       ${form}
@@ -379,9 +380,10 @@ listen('daemon-msg', ({ payload: { host, msg } }) => {
 });
 
 $('#hosts').addEventListener('click', (e) => {
-  const t = e.target.closest('[data-new],[data-cancel-new],[data-more]');
+  const t = e.target.closest('[data-new],[data-cancel-new],[data-more],[data-update]');
   if (!t) return;
-  if (t.dataset.new) { newFormOpen.add(t.dataset.new); render(); $(`form.new[data-host="${CSS.escape(t.dataset.new)}"] input`)?.focus(); }
+  if (t.dataset.update) updateDaemon(t.dataset.update);
+  else if (t.dataset.new) { newFormOpen.add(t.dataset.new); render(); $(`form.new[data-host="${CSS.escape(t.dataset.new)}"] input`)?.focus(); }
   else if (t.dataset.cancelNew) { newFormOpen.delete(t.dataset.cancelNew); render(); }
   else if (t.hasAttribute('data-more')) {
     const li = t.closest('.sess');
@@ -389,6 +391,13 @@ $('#hosts').addEventListener('click', (e) => {
     openMenu(r.left, r.bottom + 4, li.dataset.host, li.dataset.session);
   }
 });
+// The host pulls, builds (a minute or two) and restarts its daemon; the connection drops
+// and comes back on its own. Hosts installed before this existed need one manual update.
+function updateDaemon(host) {
+  hostSend(host, { type: 'session_action', session: '*', action: 'update_daemon' });
+  flash(`${host}: updating the daemon. It reconnects by itself when done.`, true);
+}
+
 $('#hosts').addEventListener('change', (e) => {
   const k = e.target.dataset?.pick;
   if (!k) return;
