@@ -240,8 +240,12 @@ fn layout(app: &AppHandle) {
             // the window's right edge instead, which makes switching back instant.
             let keep = cfg!(target_os = "linux") && !active && st.previous.as_deref() == Some(a.id.as_str());
             let x = if keep { size.width + 64.0 } else { SIDEBAR_WIDTH };
+            let was_active = wv.position().ok().map(|p| p.to_logical::<f64>(scale).x) == Some(SIDEBAR_WIDTH);
             place(&wv, x, TITLEBAR_HEIGHT, content_w, content_h);
-            set_visible(&wv, active || keep);
+            let newly_shown = set_visible_changed(&wv, active || keep);
+            if active && !was_active && !newly_shown {
+                refit(&wv);
+            }
         }
     }
 }
@@ -249,31 +253,49 @@ fn layout(app: &AppHandle) {
 /// Shows or hides a webview only when that actually changes; each call costs a trip
 /// through the toolkit even when it's a no-op.
 fn set_visible(wv: &tauri::Webview, visible: bool) {
+    set_visible_changed(wv, visible);
+}
+
+/// set_visible, telling whether the page was just shown (and so already refitted).
+fn set_visible_changed(wv: &tauri::Webview, visible: bool) -> bool {
     static SHOWN: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
     let mut shown = SHOWN.lock().unwrap();
     let shown = shown.get_or_insert_with(HashMap::new);
     if shown.get(wv.label()) == Some(&visible) {
-        return;
+        return false;
     }
     shown.insert(wv.label().to_string(), visible);
     let _ = if visible { wv.show() } else { wv.hide() };
-    // Linux: a page shown again could keep the height it had when it was hidden, which cut
-    // off claude.ai's message box at the bottom until the window was resized. Resizing it
-    // once more after it's shown makes Chromium take the current size.
-    #[cfg(target_os = "linux")]
     if visible {
+        refit(wv);
+    }
+    visible
+}
+
+/// Linux: a page that comes into view (shown, moved back from past the window's edge, or
+/// just created) can keep an older, smaller size inside Chromium, which cut off
+/// claude.ai's message box at the bottom until the window was resized. Setting the same
+/// size again is ignored, so change it by a pixel and back, once right away and again
+/// after the page has had time to lay out.
+fn refit(wv: &tauri::Webview) {
+    #[cfg(target_os = "linux")]
+    {
         let wv = wv.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(60));
-            let wv2 = wv.clone();
-            let _ = wv.app_handle().run_on_main_thread(move || {
-                let (Ok(size), Some(scale)) = (wv2.size(), wv2.window().scale_factor().ok()) else { return };
-                let s = size.to_logical::<f64>(scale);
-                let _ = wv2.set_size(LogicalSize::new(s.width, (s.height - 1.0).max(1.0)));
-                let _ = wv2.set_size(LogicalSize::new(s.width, s.height));
-            });
+            for delay in [60, 400] {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+                let wv2 = wv.clone();
+                let _ = wv.app_handle().run_on_main_thread(move || {
+                    let (Ok(size), Some(scale)) = (wv2.size(), wv2.window().scale_factor().ok()) else { return };
+                    let s = size.to_logical::<f64>(scale);
+                    let _ = wv2.set_size(LogicalSize::new(s.width, (s.height - 1.0).max(1.0)));
+                    let _ = wv2.set_size(LogicalSize::new(s.width, s.height));
+                });
+            }
         });
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = wv;
 }
 
 fn host_allowed_in_app(url: &Url) -> bool {
