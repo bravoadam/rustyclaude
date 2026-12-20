@@ -244,6 +244,9 @@ struct Live {
     /// Since when a managed session has had no Remote Control connection, and when the
     /// watchdog last tried to bring one back.
     rc_missing_since: Option<Instant>,
+    /// /rename to type once the session is idle.
+    rename_to: Option<String>,
+    renamed_at: Option<Instant>,
     rc_watchdog_at: Option<Instant>,
 }
 
@@ -587,6 +590,21 @@ fn supervise(st: &State) {
             }
         }
         drive_rc(st, &r.name, l, &screen, def, &pids);
+        // Also catches sessions that were copied before the daemon knew to rename them.
+        if l.rename_to.is_none()
+            && l.renamed_at.is_none_or(|t| t.elapsed() > Duration::from_secs(300))
+            && !l.rc_want && l.login.is_none() && record_name(st, &r.name, def, &pids).is_some_and(|n| is_branch_name(&n)) {
+            l.rename_to = Some(rc_name(st, &r.name, def));
+        }
+        if l.rename_to.is_some() && l.login.is_none() {
+            let tail = last_lines(&screen, 8);
+            let idle = !BUSY.is_match(&tail) && !MENU_FOOTER.is_match(&tail) && !tail.to_lowercase().contains("enter to select");
+            if idle {
+                let n = l.rename_to.take().unwrap();
+                l.renamed_at = Some(Instant::now());
+                let _ = tmux::type_line(&r.name, &format!("/rename {n}"));
+            }
+        }
         drive_login(st, &r.name, l, &screen, counts, def);
         // A moved session that had stopped at its usage limit picks up where it left off.
         if l.resume_at.is_some_and(|t| Instant::now() >= t) && !l.rc_want && l.login.is_none() {
@@ -718,6 +736,11 @@ fn drive_rc(st: &State, name: &str, l: &mut Live, screen: &str, def: Option<&Ses
         }
         l.rc_want = false;
         l.rc_requested = None;
+        // Copying to the new account renamed the session ("… (Branch)"), and that's the
+        // name claude.ai shows: give it back the name it had.
+        if record_name(st, name, def, pids).is_some_and(|n| is_branch_name(&n)) {
+            l.rename_to = Some(l.rc_name.clone().unwrap_or_else(|| rc_name(st, name, def)));
+        }
         l.rc_name = None;
         l.rc_old_bridge = None;
         if std::mem::take(&mut l.resume_after_rc) {
@@ -765,6 +788,24 @@ fn drive_rc(st: &State, name: &str, l: &mut Live, screen: &str, def: Option<&Ses
 /// the name it had on the old account: one the user gave it (/rename, --name) wins; managed
 /// sessions were started as `--remote-control <tmux name>`; others were named by Claude Code
 /// after the conversation.
+fn is_branch_name(n: &str) -> bool {
+    n.trim_end().ends_with("(Branch)")
+}
+
+/// The session's current name in Claude Code's record.
+fn record_name(st: &State, name: &str, def: Option<&SessionDef>, pids: &HashMap<String, u32>) -> Option<String> {
+    let pid = *pids.get(name)?;
+    let cfg_dir = match def {
+        Some(d) => session_config_dir(st, d),
+        None => process_config_dir(pid).unwrap_or_else(|| {
+            std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| st.home.join(".claude"))
+        }),
+    };
+    let rec: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(cfg_dir.join("sessions").join(format!("{pid}.json"))).ok()?).ok()?;
+    rec["name"].as_str().map(str::to_string)
+}
+
 fn rc_name(st: &State, name: &str, def: Option<&SessionDef>) -> String {
     match (conversation_title(st, name, def), def) {
         (Some((true, title)), _) => title,
@@ -791,7 +832,10 @@ fn conversation_title(st: &State, name: &str, def: Option<&SessionDef>) -> Optio
     };
     let rec: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(cfg_dir.join("sessions").join(format!("{pid}.json"))).ok()?).ok()?;
-    if rec["nameSource"] == "user" {
+    // Copying a session to another account names the copy "<something> (Branch)" as if the
+    // user had: not a name to keep.
+    let branch_name = rec["name"].as_str().is_some_and(is_branch_name);
+    if rec["nameSource"] == "user" && !branch_name {
         if let Some(n) = rec["name"].as_str().and_then(clean) {
             return Some((true, n));
         }
