@@ -1025,6 +1025,35 @@ fn start_update() -> Result<()> {
     Ok(())
 }
 
+/// What the daemon knows about a session's sign-in and Remote Control, and the end of
+/// its screen: for working out why a move didn't come back on claude.ai.
+fn diagnose(st: &State, name: &str) -> String {
+    let def = st.def(name);
+    let pids = claude_pids();
+    let screen = tmux::capture(name, HISTORY).unwrap_or_default();
+    let ago = |t: Option<Instant>| t.map_or("-".to_string(), |t| format!("{}s ago", t.elapsed().as_secs()));
+    let mut out = format!(
+        "pid: {:?}\nbridge now: {:?}\n",
+        pids.get(name),
+        bridge_id(st, name, def.as_ref(), &pids)
+    );
+    if let Some(l) = st.live.lock().unwrap().get(name) {
+        out += &format!(
+            "login running: {}\nsettling: {}\nrc_pending: {}\nrc_want: {} (tries {}, since {}, last typed {})\nold bridge: {:?}\nresume_after_rc: {}\n",
+            l.login.is_some(),
+            l.settle_until.is_some(),
+            l.rc_pending,
+            l.rc_want,
+            l.rc_tries,
+            ago(l.rc_since),
+            ago(l.rc_requested),
+            l.rc_old_bridge,
+            l.resume_after_rc,
+        );
+    }
+    out + "--- screen ---\n" + &last_lines(&screen, 30)
+}
+
 fn action(st: &State, name: &str, action: &str) -> Result<()> {
     match action {
         "update_daemon" => start_update()?,
@@ -1244,6 +1273,14 @@ async fn handle(stream: TcpStream, st: Arc<State>) -> Result<()> {
                         let info =
                             create_session(&st2, name, cwd, resume.unwrap_or(true), skip_permissions.unwrap_or(false))?;
                         let _ = out2.send(DaemonMsg::SessionStarted { session: info });
+                    }
+                    ClientMsg::SessionAction { session, action: a } if a == "diagnose" => {
+                        let _ = out2.send(DaemonMsg::File {
+                            request: "diagnose".into(),
+                            path: session.clone(),
+                            mime: "text/plain".into(),
+                            data: proto::encode(diagnose(&st2, &session).as_bytes()),
+                        });
                     }
                     ClientMsg::SessionAction { session, action: a } => action(&st2, &session, &a)?,
                     ClientMsg::LoginStart { session, account } => {
