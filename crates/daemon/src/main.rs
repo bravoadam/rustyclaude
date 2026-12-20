@@ -574,7 +574,7 @@ fn supervise(st: &State) {
         // Control connection for a minute (a move the daemon lost track of in a restart, a
         // dropped connection, ...), reconnect it. At most every 30 minutes, so a session
         // that can't connect (e.g. an org policy) isn't typed into forever.
-        if def.is_some() && !l.needs_login && !l.limited && !l.rc_want && l.login.is_none() && l.settle_until.is_none() {
+        if def.is_some() && !l.needs_login && !l.rc_want && l.login.is_none() && l.settle_until.is_none() {
             if bridge_id(st, &r.name, def, &pids) == Some(None) {
                 let since = *l.rc_missing_since.get_or_insert_with(Instant::now);
                 let due = l.rc_watchdog_at.is_none_or(|t| t.elapsed() > Duration::from_secs(1800));
@@ -705,7 +705,9 @@ fn drive_rc(st: &State, name: &str, l: &mut Live, screen: &str, def: Option<&Ses
     // The footer's "/rc" (not "/rc reconnecting" or "/rc failed") means connected.
     let footer_on = last_lines(screen, 2).lines().any(|ln| ln.trim_end().ends_with("/rc"));
     let connected = match bridge_id(st, name, def, pids) {
-        Some(Some(b)) => footer_on && l.rc_old_bridge.as_deref() != Some(b.as_str()),
+        // Claude Code's record is the authority; the footer can be pushed off the bottom
+        // line (workflow progress, background tasks).
+        Some(Some(b)) => l.rc_old_bridge.as_deref() != Some(b.as_str()),
         Some(None) => false,
         None => footer_on,
     };
@@ -727,9 +729,15 @@ fn drive_rc(st: &State, name: &str, l: &mut Live, screen: &str, def: Option<&Ses
         return;
     }
     if RC_ON_MENU.is_match(&tail) {
-        // On, but not a connection that counts (the old account's): drop it, then reconnect.
         l.rc_requested = Some(now);
-        let _ = choose(name, screen, &RC_ON_MENU);
+        let stale = matches!(bridge_id(st, name, def, pids), Some(Some(b)) if l.rc_old_bridge.as_deref() == Some(b.as_str()));
+        if stale {
+            // On, but with the old account's connection: drop it, then reconnect.
+            let _ = choose(name, screen, &RC_ON_MENU);
+        } else {
+            // Nothing to fix from this menu; close it and try again later.
+            let _ = tmux::key(name, "Escape");
+        }
     } else if RC_YES_NO.is_match(&tail) {
         l.rc_requested = Some(now);
         let _ = tmux::type_line(name, "y");
