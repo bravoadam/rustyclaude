@@ -55,6 +55,9 @@ static TRUST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)yes, i trust t
 /// ("This session belongs to another account"); its default is "Exit Claude Code".
 /// Copying it to the new account keeps the conversation and lets Remote Control connect.
 static COPY_TO_ACCOUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\W*copy to .* and continue").unwrap());
+/// Its confirmation, "Copy this session to <account>?", defaults to "Go Back".
+static COPY_CONFIRM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)copy this session to ").unwrap());
+static CONTINUE_OPTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\W*continue\s*$").unwrap());
 /// /remote-control while Remote Control is already on: a menu to disconnect or keep it.
 static RC_ON_MENU: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)disconnect this session").unwrap());
 static RC_YES_NO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)enable remote control\? \(y/n\)").unwrap());
@@ -558,6 +561,8 @@ fn supervise(st: &State) {
             Some(&*TRUST)
         } else if live_menu(&screen, &COPY_TO_ACCOUNT) {
             Some(&*COPY_TO_ACCOUNT)
+        } else if COPY_CONFIRM.is_match(&last_lines(&screen, 8)) && live_menu(&screen, &CONTINUE_OPTION) {
+            Some(&*CONTINUE_OPTION)
         } else {
             None
         };
