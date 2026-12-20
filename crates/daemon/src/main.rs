@@ -51,6 +51,10 @@ static BYPASS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)yes, i accept
 /// the session, so it's trusted.
 static TRUST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)yes, i trust this folder").unwrap());
 /// Confirmation menu shown by /remote-control (option 1 is the default).
+/// After /login to another account, newer Claude Code asks what to do with the session
+/// ("This session belongs to another account"); its default is "Exit Claude Code".
+/// Copying it to the new account keeps the conversation and lets Remote Control connect.
+static COPY_TO_ACCOUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\W*copy to .* and continue").unwrap());
 /// /remote-control while Remote Control is already on: a menu to disconnect or keep it.
 static RC_ON_MENU: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)disconnect this session").unwrap());
 static RC_YES_NO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)enable remote control\? \(y/n\)").unwrap());
@@ -234,6 +238,10 @@ struct Live {
     rc_since: Option<Instant>,
     /// A Remote Control connection that doesn't count (the old account's).
     rc_old_bridge: Option<String>,
+    /// Since when a managed session has had no Remote Control connection, and when the
+    /// watchdog last tried to bring one back.
+    rc_missing_since: Option<Instant>,
+    rc_watchdog_at: Option<Instant>,
 }
 
 struct State {
@@ -548,12 +556,30 @@ fn supervise(st: &State) {
             Some(&*BYPASS)
         } else if def.is_some() && live_menu(&screen, &TRUST) {
             Some(&*TRUST)
+        } else if live_menu(&screen, &COPY_TO_ACCOUNT) {
+            Some(&*COPY_TO_ACCOUNT)
         } else {
             None
         };
         if let Some(option) = answer {
             l.last_menu_answer = Some(Instant::now());
             let _ = choose(&r.name, &screen, option);
+        }
+        // Watchdog: managed sessions are meant to be on claude.ai. If one has had no Remote
+        // Control connection for a minute (a move the daemon lost track of in a restart, a
+        // dropped connection, ...), reconnect it. At most every 30 minutes, so a session
+        // that can't connect (e.g. an org policy) isn't typed into forever.
+        if def.is_some() && !l.needs_login && !l.limited && !l.rc_want && l.login.is_none() && l.settle_until.is_none() {
+            if bridge_id(st, &r.name, def, &pids) == Some(None) {
+                let since = *l.rc_missing_since.get_or_insert_with(Instant::now);
+                let due = l.rc_watchdog_at.is_none_or(|t| t.elapsed() > Duration::from_secs(1800));
+                if since.elapsed() > Duration::from_secs(60) && due {
+                    l.rc_watchdog_at = Some(Instant::now());
+                    request_rc(&r.name, l);
+                }
+            } else {
+                l.rc_missing_since = None;
+            }
         }
         drive_rc(st, &r.name, l, &screen, def, &pids);
         drive_login(st, &r.name, l, &screen, counts, def);
