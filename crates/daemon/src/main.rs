@@ -725,9 +725,11 @@ fn drive_rc(st: &State, name: &str, l: &mut Live, screen: &str, def: Option<&Ses
     let connected = match bridge_id(st, name, def, pids) {
         // Claude Code's record is the authority; the footer can be pushed off the bottom
         // line (workflow progress, background tasks).
-        Some(Some(b)) => l.rc_old_bridge.as_deref() != Some(b.as_str()),
+        // Only a connection made by our own /remote-control <name> counts: one Claude Code
+        // made by itself has the default title.
+        Some(Some(b)) => l.rc_tries > 0 && l.rc_old_bridge.as_deref() != Some(b.as_str()),
         Some(None) => false,
-        None => footer_on,
+        None => l.rc_tries > 0 && footer_on,
     };
     let recent = l.rc_requested.is_some_and(|t| t.elapsed() < Duration::from_secs(4));
     if connected {
@@ -776,10 +778,32 @@ fn drive_rc(st: &State, name: &str, l: &mut Live, screen: &str, def: Option<&Ses
             && !tail.to_lowercase().contains("esc to close");
         let due = l.rc_requested.is_none_or(|t| t.elapsed() > Duration::from_secs(20));
         if idle && due {
+            let rc = l.rc_name.clone().unwrap_or_else(|| rc_name(st, name, def));
+            // The copy to a new account is named "… (Branch)": rename it first, so the
+            // conversation and claude.ai both carry the right name.
+            if record_name(st, name, def, pids).is_some_and(|n| is_branch_name(&n)) {
+                l.rc_requested = Some(now - Duration::from_secs(16));
+                l.renamed_at = Some(now);
+                let _ = tmux::type_line(name, &format!("/rename {rc}"));
+                return;
+            }
+            // claude.ai takes its title from the session's name when the connection is made,
+            // so one made before the rename (Claude Code reconnecting by itself after the
+            // copy) shows "Chat on <host>": drop it and connect again.
+            if let Some(Some(b)) = bridge_id(st, name, def, pids) {
+                l.rc_old_bridge = Some(b);
+            }
+            // The session's name is right by now, and gives claude.ai its title: no argument.
+            // (Newer Claude Code sends /remote-control's argument to Claude as a message.)
+            if record_name(st, name, def, pids).as_deref() != Some(rc.as_str()) && l.renamed_at.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                l.rc_requested = Some(now - Duration::from_secs(16));
+                l.renamed_at = Some(now);
+                let _ = tmux::type_line(name, &format!("/rename {rc}"));
+                return;
+            }
             l.rc_tries += 1;
             l.rc_requested = Some(now);
-            let rc = l.rc_name.clone().unwrap_or_else(|| name.to_string());
-            let _ = tmux::type_line(name, &format!("/remote-control {rc}"));
+            let _ = tmux::type_line(name, "/remote-control");
         }
     }
 }
