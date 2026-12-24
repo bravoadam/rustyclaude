@@ -853,7 +853,12 @@ fn usage_report(app: AppHandle, webview: tauri::Webview, orgs: Vec<serde_json::V
         }
         out_orgs.push(json!({ "uuid": uuid, "name": o["name"], "limits": limits, "raw": o["usage"] }));
     }
-    all["accounts"][&account] = json!({ "updated_at": now, "orgs": out_orgs });
+    // Keep the free resets recorded for this account (reset_seen).
+    if !all["accounts"][&account].is_object() {
+        all["accounts"][&account] = json!({});
+    }
+    all["accounts"][&account]["updated_at"] = json!(now);
+    all["accounts"][&account]["orgs"] = json!(out_orgs);
     all["updated_at"] = json!(now);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
@@ -865,6 +870,48 @@ fn usage_report(app: AppHandle, webview: tauri::Webview, orgs: Vec<serde_json::V
         let _ = f.write_all(history.as_bytes());
     }
     Ok(())
+}
+
+/// A claude.ai API reply that mentions a free usage reset (see inject.js). Each reply is
+/// appended to <app data>/reset-replies.jsonl with the account and URL, and the latest
+/// reply per account and URL is kept in usage.json, which the usage API serves.
+#[tauri::command]
+fn reset_seen(app: AppHandle, webview: tauri::Webview, url: String, body: String) -> Result<(), String> {
+    use serde_json::{json, Value};
+    let id = webview.label().strip_prefix("acct-").ok_or("not an account tab")?;
+    let account = {
+        let st = app.state::<Shared>();
+        let st = st.lock().unwrap();
+        st.cfg.accounts.iter().find(|a| a.id == id).map(|a| a.name.clone()).ok_or("no such account")?
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let data: Value = serde_json::from_str(&body).unwrap_or(Value::String(body));
+    // Query strings can carry ids that change per request; the path names the API.
+    let key = url.split('?').next().unwrap_or(&url).to_string();
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("reset-replies.jsonl")).map_err(|e| e.to_string())?;
+        let _ = writeln!(f, "{}", json!({ "seen_at": now, "account": account, "url": url, "body": data }));
+    }
+    let path = dir.join("usage.json");
+    let mut all: Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
+    if !all["accounts"].is_object() {
+        all["accounts"] = json!({});
+    }
+    if !all["accounts"][&account].is_object() {
+        all["accounts"][&account] = json!({});
+    }
+    all["accounts"][&account]["updated_at"] = json!(now);
+    if !all["accounts"][&account]["resets"].is_object() {
+        all["accounts"][&account]["resets"] = json!({});
+    }
+    all["accounts"][&account]["resets"][&key] = json!({ "seen_at": now, "reply": data });
+    all["updated_at"] = json!(now);
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&all).unwrap()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
 /// Whether this page is a sign-in the app opened for a move, which it will approve itself.
@@ -1239,6 +1286,7 @@ fn main() {
             begin_oauth,
             cancel_oauth,
             oauth_auto,
+            reset_seen,
             usage_report,
             oauth_authorize_click,
             get_autostart,

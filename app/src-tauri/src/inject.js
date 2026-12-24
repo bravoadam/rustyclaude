@@ -93,6 +93,27 @@
     setInterval(poll, 5 * 60 * 1000);
   }
 
+  // Free usage resets Anthropic grants (a "reset" to redeem before an expiry date): the app
+  // records every claude.ai API reply that describes one, so it can list them per account
+  // (see reset_seen). The replies are only passed to the app; nothing leaves it.
+  if (window.top === window && location.hostname === 'claude.ai') {
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    const origFetch = window.fetch;
+    const looksLikeReset = (t) => /reset/i.test(t) && /expir|valid_?until|redeem/i.test(t);
+    window.fetch = async function (...args) {
+      const res = await origFetch.apply(this, args);
+      try {
+        const url = String(args[0]?.url ?? args[0]);
+        if (url.includes('/api/') && (res.headers.get('content-type') || '').includes('json')) {
+          res.clone().text().then((t) => {
+            if (t.length < 500000 && looksLikeReset(t)) invoke?.('reset_seen', { url, body: t }).catch(() => {});
+          }, () => {});
+        }
+      } catch {}
+      return res;
+    };
+  }
+
   // claude.ai ignores a mouse click on a question's option if the pointer moved 4px or more
   // between press and release (it takes that for a drag to select text). Clicking on an Apple
   // trackpad under Linux often moves the cursor that much, so the answers never registered.

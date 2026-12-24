@@ -21,6 +21,7 @@ fn main() {
         "window_focused",
         "oauth_auto",
         "oauth_authorize_click",
+        "reset_seen",
         "usage_report",
         "media_upload",
         "media_convert",
