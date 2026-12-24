@@ -8,6 +8,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod usage_api;
 mod conn;
 #[cfg(target_os = "linux")]
 mod gtk_layout;
@@ -1047,6 +1048,9 @@ fn main() {
         .manage(Shared::default())
         .setup(|app| {
             media::clear(app.handle());
+            if let Ok(dir) = app.path().app_data_dir() {
+                usage_api::start(dir);
+            }
             let cfg = config::load().unwrap_or_else(|e| {
                 eprintln!("config error, starting empty: {e:#}");
                 Config::default()
