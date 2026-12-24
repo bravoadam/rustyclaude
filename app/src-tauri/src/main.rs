@@ -811,6 +811,61 @@ fn begin_oauth(app: AppHandle, account: String, host: String, session: String, u
     Ok(())
 }
 
+/// An account tab's usage limits (see inject.js). Kept in <app data>/usage.json, one entry
+/// per account, for other tools to read; each new reset time (a limit's window rolling
+/// over) is also appended to usage-history.jsonl.
+#[tauri::command]
+fn usage_report(app: AppHandle, webview: tauri::Webview, orgs: Vec<serde_json::Value>) -> Result<(), String> {
+    use serde_json::{json, Map, Value};
+    let id = webview.label().strip_prefix("acct-").ok_or("not an account tab")?;
+    let account = {
+        let st = app.state::<Shared>();
+        let st = st.lock().unwrap();
+        st.cfg.accounts.iter().find(|a| a.id == id).map(|a| a.name.clone()).ok_or("no such account")?
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let path = dir.join("usage.json");
+    let mut all: Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
+    if !all["accounts"].is_object() {
+        all["accounts"] = json!({});
+    }
+    let before = all["accounts"][&account].clone();
+    let mut history = String::new();
+    let mut out_orgs = Vec::new();
+    for o in &orgs {
+        let uuid = o["uuid"].as_str().unwrap_or_default();
+        // Every limit the API reports: an object with a reset time.
+        let mut limits = Map::new();
+        if let Some(u) = o["usage"].as_object() {
+            for (k, v) in u {
+                if v.get("resets_at").is_some() || v.get("utilization").is_some() {
+                    limits.insert(k.clone(), json!({ "utilization": v["utilization"], "resets_at": v["resets_at"] }));
+                    let old = before["orgs"].as_array().and_then(|a| a.iter().find(|x| x["uuid"] == uuid)).map(|x| x["limits"][k]["resets_at"].clone());
+                    if !v["resets_at"].is_null() && old.as_ref() != Some(&v["resets_at"]) {
+                        history += &json!({ "seen_at": now, "account": account, "org": uuid, "org_name": o["name"], "limit": k,
+                            "resets_at": v["resets_at"], "utilization": v["utilization"] }).to_string();
+                        history.push('\n');
+                    }
+                }
+            }
+        }
+        out_orgs.push(json!({ "uuid": uuid, "name": o["name"], "limits": limits, "raw": o["usage"] }));
+    }
+    all["accounts"][&account] = json!({ "updated_at": now, "orgs": out_orgs });
+    all["updated_at"] = json!(now);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&all).unwrap()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    if !history.is_empty() {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("usage-history.jsonl")).map_err(|e| e.to_string())?;
+        let _ = f.write_all(history.as_bytes());
+    }
+    Ok(())
+}
+
 /// Whether this page is a sign-in the app opened for a move, which it will approve itself.
 #[tauri::command]
 fn oauth_auto(app: AppHandle, webview: tauri::Webview) -> bool {
@@ -1180,6 +1235,7 @@ fn main() {
             begin_oauth,
             cancel_oauth,
             oauth_auto,
+            usage_report,
             oauth_authorize_click,
             get_autostart,
             set_autostart,

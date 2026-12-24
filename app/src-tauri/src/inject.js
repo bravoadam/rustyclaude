@@ -70,6 +70,29 @@
     }, () => {});
   }
 
+  // Usage limits and when they reset (5-hour session, weekly, per-model weekly), read from
+  // claude.ai's own usage API with this tab's session and handed to the app, which keeps
+  // them in usage.json for other tools. Nothing leaves the app from here.
+  if (window.top === window && location.hostname === 'claude.ai') {
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    const poll = async () => {
+      try {
+        const res = await fetch('/api/organizations', { credentials: 'include' });
+        if (!res.ok) return;
+        const orgs = await res.json();
+        const out = [];
+        for (const o of Array.isArray(orgs) ? orgs : []) {
+          if (!o?.uuid) continue;
+          const u = await fetch(`/api/organizations/${o.uuid}/usage`, { credentials: 'include' });
+          if (u.ok) out.push({ uuid: o.uuid, name: o.name ?? '', usage: await u.json() });
+        }
+        if (out.length) await invoke?.('usage_report', { orgs: out });
+      } catch {}
+    };
+    setTimeout(poll, 15000);
+    setInterval(poll, 5 * 60 * 1000);
+  }
+
   // claude.ai ignores a mouse click on a question's option if the pointer moved 4px or more
   // between press and release (it takes that for a drag to select text). Clicking on an Apple
   // trackpad under Linux often moves the cursor that much, so the answers never registered.
