@@ -888,6 +888,11 @@ fn reset_seen(app: AppHandle, webview: tauri::Webview, url: String, body: String
     let data: Value = serde_json::from_str(&body).unwrap_or(Value::String(body));
     // Query strings can carry ids that change per request; the path names the API.
     let key = url.split('?').next().unwrap_or(&url).to_string();
+    // Billing replies (card details) are never kept, whatever the page sends.
+    let lower = key.to_lowercase();
+    if ["subscription", "billing", "payment", "invoice"].iter().any(|w| lower.contains(w)) {
+        return Ok(());
+    }
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     {

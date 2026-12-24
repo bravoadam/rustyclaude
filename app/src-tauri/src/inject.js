@@ -93,25 +93,45 @@
     setInterval(poll, 5 * 60 * 1000);
   }
 
-  // Free usage resets Anthropic grants (a "reset" to redeem before an expiry date): the app
-  // records every claude.ai API reply that describes one, so it can list them per account
-  // (see reset_seen). The replies are only passed to the app; nothing leaves it.
-  if (window.top === window && location.hostname === 'claude.ai') {
-    const invoke = window.__TAURI_INTERNALS__?.invoke;
-    const origFetch = window.fetch;
+  // Free usage resets Anthropic grants (a reset to redeem before an expiry date) appear in
+  // the Usage panel of claude.ai's settings. The page's own API replies are passed to the
+  // app (reset_seen), which lists them per account; nothing leaves the app. The panel is
+  // loaded now and then in a hidden frame, so they're recorded without opening it.
+  if (location.hostname === 'claude.ai') {
+    const top = window.top === window;
+    const report = top
+      ? (url, body) => window.__TAURI_INTERNALS__?.invoke('reset_seen', { url, body }).catch(() => {})
+      : (url, body) => { try { window.top.__rcResetSeen?.(url, body); } catch {} };
+    if (top) Object.defineProperty(window, '__rcResetSeen', { value: report });
+    // Billing replies mention resets and expiry too (cycle resets, card expiry): not these.
+    const skip = /subscription|billing|payment|invoice/i;
     const looksLikeReset = (t) => /reset/i.test(t) && /expir|valid_?until|redeem/i.test(t);
+    const origFetch = window.fetch;
     window.fetch = async function (...args) {
       const res = await origFetch.apply(this, args);
       try {
         const url = String(args[0]?.url ?? args[0]);
-        if (url.includes('/api/') && (res.headers.get('content-type') || '').includes('json')) {
-          res.clone().text().then((t) => {
-            if (t.length < 500000 && looksLikeReset(t)) invoke?.('reset_seen', { url, body: t }).catch(() => {});
-          }, () => {});
+        if (url.includes('/api/') && !skip.test(url) && (res.headers.get('content-type') || '').includes('json')) {
+          res.clone().text().then((t) => { if (t.length < 500000 && looksLikeReset(t)) report(url, t); }, () => {});
         }
       } catch {}
       return res;
     };
+    if (top) {
+      const peek = () => {
+        if (document.querySelector('iframe[data-rc-usage]')) return;
+        const f = document.createElement('iframe');
+        f.dataset.rcUsage = '';
+        f.src = '/settings/usage';
+        f.setAttribute('aria-hidden', 'true');
+        f.tabIndex = -1;
+        f.style.cssText = 'position:fixed;width:1200px;height:900px;left:-10000px;top:0;border:0;visibility:hidden;pointer-events:none';
+        document.documentElement.appendChild(f);
+        setTimeout(() => f.remove(), 60000);
+      };
+      setTimeout(peek, 30000);
+      setInterval(peek, 30 * 60 * 1000);
+    }
   }
 
   // claude.ai ignores a mouse click on a question's option if the pointer moved 4px or more
